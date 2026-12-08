@@ -10,6 +10,9 @@
 #include <sys/resource.h>
 #endif
 #include "server.h"
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 #include "cJSON.h"
 #include "log.h"
 #include "aros_hal.h"
@@ -987,6 +990,25 @@ int server_start(int port, int mode, RequestHandler handler) {
             }
         }
         if (ssl_ok) {
+#ifndef _WIN32
+            const char *cert_roots[] = { "storage/arws/certs", "arcore/storage/arws/certs", "../storage/arws/certs" };
+            for (int r = 0; r < 3; r++) {
+                DIR *cd = opendir(cert_roots[r]);
+                if (!cd) continue;
+                struct dirent *de;
+                while ((de = readdir(cd)) != NULL) {
+                    if (de->d_name[0] == '.') continue;
+                    char cp[512], kp[512];
+                    snprintf(cp, sizeof(cp), "%s/%s/cert.pem", cert_roots[r], de->d_name);
+                    snprintf(kp, sizeof(kp), "%s/%s/key.pem", cert_roots[r], de->d_name);
+                    if (ar_ssl_ctx_add_sni_cert(ctx, de->d_name, cp, kp) == 0) {
+                        alri_print("[ARWS] SNI cert loaded for domain: %s\n", de->d_name);
+                    }
+                }
+                closedir(cd);
+                break;
+            }
+#endif
             void *redir = ar_thread_create(redirector_thread, NULL);
             if (redir) ar_thread_detach(redir);
             using_ssl = 1;
