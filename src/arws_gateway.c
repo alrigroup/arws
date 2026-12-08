@@ -933,7 +933,7 @@ static void *client_handler_loop(void *arg) {
                         if (rl_win <= 0 || rl_win > INT_MAX) rl_win = 60;
                         int rl_max_i = (int)rl_max;
                         int rl_win_i = (int)rl_win;
-                        char rl_path[128];
+                        char rl_path[256];
                         if (prefix[0] && prefix[0] == '/' && strcmp(prefix, "/") != 0) {
                             snprintf(rl_path, sizeof(rl_path), "%s", prefix);
                         } else {

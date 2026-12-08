@@ -24,6 +24,16 @@ static int ct_compare(const void *a, const void *b, size_t len) {
     return diff;
 }
 
+/* Copy at most cap-1 bytes and always NUL-terminate. Avoids the
+ * stringop-truncation pitfall of strncpy when src fills the buffer. */
+static void copy_bounded(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    size_t n = src ? strlen(src) : 0;
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 static int tokens_match(const char *a, const char *b) {
     if (!a || !b) return 0;
     size_t la = strlen(a), lb = strlen(b);
@@ -76,9 +86,9 @@ ArwsSession* arws_session_create(const char *user, const char *ip,
 
     char token[128];
     arws_session_generate_token(token, sizeof(token));
-    strncpy(sessions[idx].token, token, sizeof(sessions[idx].token) - 1);
-    strncpy(sessions[idx].user, user, sizeof(sessions[idx].user) - 1);
-    strncpy(sessions[idx].ip, ip, sizeof(sessions[idx].ip) - 1);
+    copy_bounded(sessions[idx].token, sizeof(sessions[idx].token), token);
+    copy_bounded(sessions[idx].user, sizeof(sessions[idx].user), user);
+    copy_bounded(sessions[idx].ip, sizeof(sessions[idx].ip), ip);
     sessions[idx].role = role;
     sessions[idx].created_at = ar_time_ms() / 1000;
     sessions[idx].expires_at = sessions[idx].created_at + ttl_seconds;
