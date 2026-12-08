@@ -12,6 +12,7 @@
 #define ARWS_PROXY_TIMEOUT_MS 10000
 
 int arws_proxy_init(void);
+void arws_proxy_thread_cleanup(void);
 int arws_proxy_forward(const char *target_url,
                        const unsigned char *raw_req, int raw_len,
                        unsigned char *out_resp, int max_resp_len);

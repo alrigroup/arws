@@ -6,445 +6,628 @@
  * and at: https://github.com/alrigroup/licenses/tree/main
  */
 
-#include "arws_stream_proxy.h"
-#include "arws_utils.h"
-#include "log.h"
 #include "aros_hal.h"
+#include "ar_ipc.h"
+#include "arws_stream_proxy.h"
+#include "log.h"
+#include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <stdarg.h>
-
-#ifdef _WIN32
-#include <winsock2.h>
-#else
-#include <sys/select.h>
-#include <unistd.h>
 #include <errno.h>
+#include <limits.h>
+
+#ifndef _WIN32
+#include <strings.h>
 #endif
 
-static int parse_target(const char *url, char *host, int host_size,
-                        int *port) {
-    if (!url || !host || host_size < 1) return -1;
-    *port = 80;
-    const char *p = url;
-    int scheme_len = 0;
+static int g_arws_debug_trace = 0;
 
-    if (strncmp(p, "ws://", 5) == 0)       scheme_len = 5;
-    else if (strncmp(p, "wss://", 6) == 0)  { scheme_len = 6; *port = 443; }
-    else if (strncmp(p, "http://", 7) == 0) scheme_len = 7;
-    else if (strncmp(p, "https://", 8) == 0) { scheme_len = 8; *port = 443; }
-    else return -1;
-    p += scheme_len;
+#define ARWS_TRACE(...)                                         \
+    do {                                                        \
+        if (__builtin_expect(g_arws_debug_trace, 0)) {          \
+            alri_print(__VA_ARGS__);                            \
+        }                                                       \
+    } while (0)
 
-    int hi = 0;
-    while (*p && *p != ':' && *p != '/' && *p != '?' && hi < host_size - 1)
-        host[hi++] = *p++;
-    host[hi] = '\0';
+#define ARWS_POOL_MAX_TARGETS 32
+#define ARWS_POOL_MAX_CONNS   8
 
-    if (*p == ':') {
-        p++;
+typedef struct {
+    char key[280]; /* "tcp:host:port" or "unix:/path" */
+    int  fds[ARWS_POOL_MAX_CONNS];
+    int  count;
+} ArwsUpstreamTargetPool;
+
+typedef struct {
+    ArwsUpstreamTargetPool targets[ARWS_POOL_MAX_TARGETS];
+    int target_count;
+} ArwsUpstreamPool;
+
+/* Zero-mutex thread-local Keep-Alive pool + scratch buffers */
+static _Thread_local ArwsUpstreamPool tl_upstreams;
+static _Thread_local unsigned char    tl_req_buf[ARWS_STREAM_BUF_SIZE];
+static _Thread_local unsigned char    tl_resp_buf[ARWS_STREAM_BUF_SIZE];
+
+static int parse_int_strict(const char *s, int def_val, int min_val, int max_val) {
+    if (!s || *s == '\0') return def_val;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || v < (long)min_val || v > (long)max_val) {
+        return def_val;
+    }
+    return (int)v;
+}
+
+
+static int parse_target_url(const char *url, int *is_unix, char *host_or_path,
+                            int buf_size, int *port) {
+    if (!url || !is_unix || !host_or_path || buf_size < 1 || !port) return -1;
+
+    if (strncmp(url, "unix://", 7) == 0) {
+        *is_unix = 1;
         *port = 0;
-        int digits = 0;
-        while (*p >= '0' && *p <= '9') {
-            if (digits >= 5 || *port > (65535 - (*p - '0')) / 10)
-                return -1;
-            *port = (*port * 10) + (*p++ - '0');
-            digits++;
-        }
-        if (*port <= 0) return -1;
+        snprintf(host_or_path, (size_t)buf_size, "%s", url + 7);
+        return (host_or_path[0] != '\0') ? 0 : -1;
+    }
+
+    *is_unix = 0;
+    const char *p = url;
+    if (strncmp(p, "http://", 7) == 0) {
+        p += 7;
+    } else if (strncmp(p, "https://", 8) == 0) {
+        p += 8;
+    }
+
+    const char *slash = strchr(p, '/');
+    const char *colon = strchr(p, ':');
+
+    if (colon && (!slash || colon < slash)) {
+        int hlen = (int)(colon - p);
+        if (hlen <= 0 || hlen >= buf_size) return -1;
+        memcpy(host_or_path, p, (size_t)hlen);
+        host_or_path[hlen] = '\0';
+        int parsed_port = parse_int_strict(colon + 1, -1, 1, 65535);
+        if (parsed_port <= 0) return -1;
+        *port = parsed_port;
+    } else {
+        int hlen = slash ? (int)(slash - p) : (int)strlen(p);
+        if (hlen <= 0 || hlen >= buf_size) return -1;
+        memcpy(host_or_path, p, (size_t)hlen);
+        host_or_path[hlen] = '\0';
+        *port = 80;
     }
     return 0;
 }
 
-static int append_str(unsigned char *buf, int bufsize, int pos, const char *fmt, ...) {
-    int rem = bufsize - pos;
-    if (rem <= 0) return -1;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf((char *)buf + pos, rem, fmt, ap);
-    va_end(ap);
-    if (n < 0 || n >= rem) return -1;
-    return pos + n;
+static void make_pool_key(int is_unix, const char *host_or_path, int port,
+                          char *out, size_t out_sz) {
+    if (is_unix) {
+        snprintf(out, out_sz, "unix:%.260s", host_or_path);
+    } else {
+        snprintf(out, out_sz, "tcp:%.250s:%d", host_or_path, port);
+    }
+}
+
+static int connect_upstream(int is_unix, const char *host_or_path, int port) {
+    if (is_unix) {
+        int fd = ar_ipc_unix_client_connect(host_or_path);
+        if (fd < 0) return -1;
+        ar_socket_set_recv_timeout(fd, ARWS_STREAM_TIMEOUT_MS);
+        return fd;
+    }
+
+    int fd = ar_socket_create(1);
+    if (fd < 0) return -1;
+    if (ar_socket_connect(fd, host_or_path, (uint16_t)port) < 0) {
+        ar_socket_close(fd);
+        return -1;
+    }
+    ar_socket_set_recv_timeout(fd, ARWS_STREAM_TIMEOUT_MS);
+    return fd;
+}
+
+static int pool_acquire_conn(int is_unix, const char *host_or_path, int port) {
+    char key[280];
+    make_pool_key(is_unix, host_or_path, port, key, sizeof(key));
+
+    for (int i = 0; i < tl_upstreams.target_count; i++) {
+        ArwsUpstreamTargetPool *tp = &tl_upstreams.targets[i];
+        if (strcmp(tp->key, key) == 0 && tp->count > 0) {
+            return tp->fds[--tp->count];
+        }
+    }
+    return connect_upstream(is_unix, host_or_path, port);
+}
+
+static void pool_release_conn(int is_unix, const char *host_or_path, int port, int fd) {
+    if (fd < 0) return;
+    char key[280];
+    make_pool_key(is_unix, host_or_path, port, key, sizeof(key));
+
+    ArwsUpstreamTargetPool *tp = NULL;
+    for (int i = 0; i < tl_upstreams.target_count; i++) {
+        if (strcmp(tl_upstreams.targets[i].key, key) == 0) {
+            tp = &tl_upstreams.targets[i];
+            break;
+        }
+    }
+    if (!tp && tl_upstreams.target_count < ARWS_POOL_MAX_TARGETS) {
+        tp = &tl_upstreams.targets[tl_upstreams.target_count++];
+        snprintf(tp->key, sizeof(tp->key), "%s", key);
+        tp->count = 0;
+    }
+    if (tp && tp->count < ARWS_POOL_MAX_CONNS) {
+        tp->fds[tp->count++] = fd;
+        return;
+    }
+    ar_socket_close(fd);
+}
+
+static _Thread_local ArPoll *tl_stream_poll = NULL;
+
+static int poll_read_single(int fd, int timeout_ms) {
+    if (!tl_stream_poll) {
+        tl_stream_poll = ar_poll_create();
+        if (!tl_stream_poll) return -1;
+    }
+    if (ar_poll_add(tl_stream_poll, fd, 1, NULL) < 0) {
+        return -1;
+    }
+    ArPollEvent ev;
+    int r = ar_poll_wait(tl_stream_poll, &ev, 1, timeout_ms);
+    ar_poll_remove(tl_stream_poll, fd);
+    return r;
+}
+
+static int send_all(int fd, const unsigned char *data, int len) {
+    int sent = 0;
+    while (sent < len) {
+        int n = ar_socket_send(fd, (const char *)data + sent, len - sent);
+        if (n <= 0) return -1;
+        sent += n;
+    }
+    return sent;
+}
+
+static int find_header_end(const unsigned char *buf, int len) {
+    for (int i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return i + 4;
+        }
+    }
+    return -1;
+}
+
+static int parse_status_code(const unsigned char *buf, int len) {
+    if (len < 12) return 0;
+    const unsigned char *sp = (const unsigned char *)memchr(buf, ' ', (size_t)len);
+    if (!sp || (int)(sp - buf) + 4 > len) return 0;
+    int code = 0;
+    for (int i = 1; i <= 3; i++) {
+        if (sp[i] < '0' || sp[i] > '9') return 0;
+        code = code * 10 + (sp[i] - '0');
+    }
+    return code;
+}
+
+static long parse_content_length(const unsigned char *buf, int header_end) {
+    long found = -1L;
+    for (int i = 0; i + 15 < header_end; i++) {
+        if ((i == 0 || buf[i - 1] == '\n') &&
+            strncasecmp((const char *)buf + i, "Content-Length:", 15) == 0) {
+            int p = i + 15;
+            while (p < header_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            if (p >= header_end || buf[p] < '0' || buf[p] > '9') return -2L;
+            long val = 0;
+            while (p < header_end && buf[p] >= '0' && buf[p] <= '9') {
+                int d = buf[p] - '0';
+                if (val > (LONG_MAX - d) / 10) return -2L;
+                val = val * 10 + d;
+                p++;
+            }
+            while (p < header_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            if (p < header_end && buf[p] != '\r' && buf[p] != '\n') return -2L;
+            if (found >= 0 && found != val) return -2L; /* conflicting Content-Length */
+            found = val;
+        }
+    }
+    return found;
+}
+
+static int is_chunked_encoding(const unsigned char *buf, int header_end) {
+    for (int i = 0; i + 18 < header_end; i++) {
+        if ((i == 0 || buf[i - 1] == '\n') &&
+            strncasecmp((const char *)buf + i, "Transfer-Encoding:", 18) == 0) {
+            const unsigned char *val = buf + i + 18;
+            const unsigned char *eol = (const unsigned char *)memchr(val, '\n', (size_t)(header_end - (i + 18)));
+            size_t vlen = eol ? (size_t)(eol - val) : (size_t)(header_end - (i + 18));
+            for (size_t j = 0; j + 7 <= vlen; j++) {
+                if (strncasecmp((const char *)val + j, "chunked", 7) == 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Incremental RFC 7230 chunked-body framing parser. The proxy forwards the
+ * byte stream verbatim; this machine only tracks where the body ends so the
+ * upstream connection is never reused with a half-framed response. */
+enum {
+    CH_SIZE = 0,
+    CH_EXT,
+    CH_SIZE_LF,
+    CH_DATA,
+    CH_DATA_CR,
+    CH_DATA_LF,
+    CH_TRAILER_START,
+    CH_TRAILER_LINE,
+    CH_TRAILER_LF,
+    CH_DONE,
+    CH_ERROR
+};
+
+typedef struct {
+    int state;
+    uint64_t rem;
+    int digits;
+} ChunkParser;
+
+static void chunk_parser_reset(ChunkParser *cp) {
+    cp->state = CH_SIZE;
+    cp->rem = 0;
+    cp->digits = 0;
+}
+
+/* Returns the number of bytes consumed; *done is set once framing completes. */
+static int chunk_feed(ChunkParser *cp, const unsigned char *p, int n, int *done) {
+    int i = 0;
+    for (; i < n; i++) {
+        unsigned char c = p[i];
+        switch (cp->state) {
+            case CH_SIZE:
+                if (c >= '0' && c <= '9') {
+                    cp->rem = cp->rem * 16U + (uint64_t)(c - '0');
+                    cp->digits++;
+                } else if (c >= 'a' && c <= 'f') {
+                    cp->rem = cp->rem * 16U + (uint64_t)(c - 'a' + 10);
+                    cp->digits++;
+                } else if (c >= 'A' && c <= 'F') {
+                    cp->rem = cp->rem * 16U + (uint64_t)(c - 'A' + 10);
+                    cp->digits++;
+                } else if (c == ';') {
+                    if (cp->digits == 0) { cp->state = CH_ERROR; *done = 0; return i; }
+                    cp->state = CH_EXT;
+                } else if (c == '\r') {
+                    if (cp->digits == 0) { cp->state = CH_ERROR; *done = 0; return i; }
+                    cp->state = CH_SIZE_LF;
+                } else {
+                    cp->state = CH_ERROR;
+                    *done = 0;
+                    return i;
+                }
+                if (cp->rem > (1ULL << 40)) { cp->state = CH_ERROR; *done = 0; return i; }
+                break;
+            case CH_EXT:
+                if (c == '\r') cp->state = CH_SIZE_LF;
+                break;
+            case CH_SIZE_LF:
+                if (c != '\n') { cp->state = CH_ERROR; *done = 0; return i; }
+                if (cp->rem == 0) {
+                    cp->state = CH_TRAILER_START;
+                } else {
+                    cp->state = CH_DATA;
+                }
+                break;
+            case CH_DATA:
+                if (cp->rem > 0) cp->rem--;
+                if (cp->rem == 0) cp->state = CH_DATA_CR;
+                break;
+            case CH_DATA_CR:
+                if (c != '\r') { cp->state = CH_ERROR; *done = 0; return i; }
+                cp->state = CH_DATA_LF;
+                break;
+            case CH_DATA_LF:
+                if (c != '\n') { cp->state = CH_ERROR; *done = 0; return i; }
+                cp->rem = 0;
+                cp->digits = 0;
+                cp->state = CH_SIZE;
+                break;
+            case CH_TRAILER_START:
+                if (c == '\r') {
+                    cp->state = CH_TRAILER_LF;
+                } else {
+                    cp->state = CH_TRAILER_LINE;
+                }
+                break;
+            case CH_TRAILER_LINE:
+                if (c == '\n') cp->state = CH_TRAILER_START;
+                break;
+            case CH_TRAILER_LF:
+                if (c != '\n') { cp->state = CH_ERROR; *done = 0; return i; }
+                cp->state = CH_DONE;
+                *done = 1;
+                return i + 1;
+            case CH_DONE:
+                *done = 1;
+                return i;
+            default:
+                *done = 0;
+                return i;
+        }
+    }
+    *done = (cp->state == CH_DONE);
+    return n;
+}
+
+/* Close every pooled upstream socket owned by the calling thread and destroy
+ * its poll set. Must run on the worker thread itself (thread-local state). */
+void arws_stream_proxy_thread_cleanup(void) {
+    for (int i = 0; i < tl_upstreams.target_count; i++) {
+        ArwsUpstreamTargetPool *tp = &tl_upstreams.targets[i];
+        for (int j = 0; j < tp->count; j++) {
+            if (tp->fds[j] >= 0) ar_socket_close(tp->fds[j]);
+            tp->fds[j] = -1;
+        }
+        tp->count = 0;
+    }
+    tl_upstreams.target_count = 0;
+    if (tl_stream_poll) {
+        ar_poll_destroy(tl_stream_poll);
+        tl_stream_poll = NULL;
+    }
+}
+
+static int response_has_connection_close(const unsigned char *buf, int header_end) {
+    for (int i = 0; i + 11 < header_end; i++) {
+        if ((i == 0 || buf[i - 1] == '\n') &&
+            strncasecmp((const char *)buf + i, "Connection:", 11) == 0) {
+            const unsigned char *val = buf + i + 11;
+            const unsigned char *eol = (const unsigned char *)memchr(val, '\n', (size_t)(header_end - (i + 11)));
+            size_t vlen = eol ? (size_t)(eol - val) : (size_t)(header_end - (i + 11));
+            for (size_t j = 0; j + 5 <= vlen; j++) {
+                if (strncasecmp((const char *)val + j, "close", 5) == 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int is_websocket_upgrade(const HttpRequest *req) {
+    if (!req) return 0;
+    for (int i = 0; i < req->header_count; i++) {
+        if (strcasecmp(req->headers[i].name, "Upgrade") == 0 &&
+            strcasecmp(req->headers[i].value, "websocket") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Connection-scoped (hop-by-hop) headers must never cross the proxy boundary.
+ * X-Real-IP / Forwarded are client-controlled and would spoof identity, so the
+ * proxy always regenerates only X-Forwarded-For from the validated peer IP. */
+static int is_dropped_request_header(const char *name, int ws_upgrade) {
+    if (!name) return 1;
+    static const char *const drop[] = {
+        "Connection", "Proxy-Connection", "Keep-Alive",
+        "Proxy-Authenticate", "Proxy-Authorization",
+        "Transfer-Encoding", "TE", "Trailer",
+        "X-Forwarded-For", "X-Real-IP", "Forwarded",
+        "CF-Connecting-IP", "X-ALRI-Trace-ID"
+    };
+    for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); i++) {
+        if (strcasecmp(name, drop[i]) == 0) return 1;
+    }
+    if (strcasecmp(name, "Upgrade") == 0) return ws_upgrade ? 0 : 1;
+    return 0;
 }
 
 int arws_build_http_request(ClientConnection *conn, HttpRequest *req,
                             unsigned char *buf, int bufsize) {
-    const char *ip = server_get_client_ip(conn);
-    int pos = 0;
-    int has_host = 0, has_connection = 0;
+    if (!req || !buf || bufsize <= 0) return -1;
 
-    pos = append_str(buf, bufsize, pos, "%s %s", req->method, req->path);
-    if (pos < 0) return -1;
-    if (req->query_params && req->query_params[0]) {
-        pos = append_str(buf, bufsize, pos, "?%s", req->query_params);
-        if (pos < 0) return -1;
-    }
-    pos = append_str(buf, bufsize, pos, " HTTP/1.1\r\n");
-    if (pos < 0) return -1;
+    int ws_upgrade = is_websocket_upgrade(req);
+    const char *trace_id = conn ? server_conn_get_trace_id(conn) : "0";
+
+    int has_query = (req->query_params && req->query_params[0] != '\0');
+    int pos = snprintf((char *)buf, (size_t)bufsize,
+                       "%s %s%s%s HTTP/1.1\r\n",
+                       req->method,
+                       req->path,
+                       has_query ? "?" : "",
+                       has_query ? req->query_params : "");
+    if (pos < 0 || pos >= bufsize) return -1;
 
     for (int i = 0; i < req->header_count; i++) {
-        const char *n = req->headers[i].name;
-        if (!has_host && strcasecmp(n, "Host") == 0) has_host = 1;
-        if (strcasecmp(n, "Connection") == 0 || strcasecmp(n, "Proxy-Connection") == 0) {
-            has_connection = 1;
-            pos = append_str(buf, bufsize, pos, "Connection: close\r\n");
+        if (is_dropped_request_header(req->headers[i].name, ws_upgrade)) {
             continue;
         }
-        pos = append_str(buf, bufsize, pos, "%s: %s\r\n", n, req->headers[i].value);
-        if (pos < 0) return -1;
+        int n = snprintf((char *)buf + pos, (size_t)(bufsize - pos),
+                         "%s: %s\r\n",
+                         req->headers[i].name, req->headers[i].value);
+        if (n < 0 || pos + n >= bufsize) return -1;
+        pos += n;
     }
 
-    if (!has_host && req->host[0]) {
-        pos = append_str(buf, bufsize, pos, "Host: %s\r\n", req->host);
-        if (pos < 0) return -1;
-    }
-    pos = append_str(buf, bufsize, pos, "X-Forwarded-For: %s\r\n", ip ? ip : "unknown");
-    if (pos < 0) return -1;
-    if (!has_connection) {
-        pos = append_str(buf, bufsize, pos, "Connection: close\r\n");
-        if (pos < 0) return -1;
-    }
-    pos = append_str(buf, bufsize, pos, "\r\n");
-    if (pos < 0) return -1;
+    const char *conn_hdr = ws_upgrade ? "Upgrade" : "keep-alive";
+    const char *peer_ip = conn ? server_get_client_ip(conn) : "0.0.0.0";
+    int n = snprintf((char *)buf + pos, (size_t)(bufsize - pos),
+                     "Connection: %s\r\n"
+                     "X-Forwarded-For: %s\r\n"
+                     "X-ALRI-Trace-ID: %s\r\n\r\n",
+                     conn_hdr,
+                     peer_ip ? peer_ip : "0.0.0.0",
+                     trace_id ? trace_id : "0");
+    if (n < 0 || pos + n >= bufsize) return -1;
+    pos += n;
 
     if (req->body && req->body_length_in_buffer > 0) {
-        int rem = bufsize - pos;
-        if (rem > 0) {
-            int body_len = req->body_length_in_buffer;
-            int to_copy = body_len < rem ? body_len : rem;
-            memcpy(buf + pos, req->body, to_copy);
-            pos += to_copy;
-        }
+        if (pos + req->body_length_in_buffer > bufsize) return -1;
+        memcpy(buf + pos, req->body, (size_t)req->body_length_in_buffer);
+        pos += req->body_length_in_buffer;
     }
-    return pos > 0 ? pos : -1;
-}
-
-static int eintr_select(int maxfd, fd_set *rfds, struct timeval *tv) {
-    int r;
-    do r = select(maxfd, rfds, NULL, NULL, tv);
-    while (r < 0
-#ifdef EINTR
-           && errno == EINTR
-#endif
-          );
-    return r;
-}
-
-static int eintr_recv(int fd, void *buf, size_t len) {
-    int n;
-    do n = ar_socket_recv(fd, buf, len);
-    while (n < 0
-#ifdef EINTR
-           && n == -EINTR
-#endif
-          );
-    return n;
-}
-
-static int pipe_data(int src_fd, int dst_fd, int *closes) {
-    char buf[ARWS_STREAM_BUF_SIZE];
-    int n = eintr_recv(src_fd, buf, sizeof(buf));
-    if (n <= 0) { *closes = 1; return n; }
-    int sent = 0;
-    while (sent < n) {
-        int w = ar_socket_send(dst_fd, buf + sent, n - sent);
-        if (w <= 0) { *closes = 1; return -1; }
-        sent += w;
-    }
-    return n;
-}
-
-static void parse_response_headers(unsigned char *buf, int header_end,
-                                   int *is_websocket, int *is_chunked,
-                                   int *content_length) {
-    char *hdr = (char *)buf;
-    int pos = 0;
-    *is_websocket = 0;
-    *is_chunked = 0;
-    *content_length = -1;
-
-    if (header_end >= 13 && strncmp(hdr, "HTTP/1.1 101 ", 13) == 0)
-        *is_websocket = 1;
-
-    while (pos < header_end) {
-        char *line_end = (char *)memchr(hdr + pos, '\r', header_end - pos);
-        if (!line_end) break;
-        int line_len = line_end - (hdr + pos);
-        if (line_len == 0) break;
-
-        char *val = (char *)memchr(hdr + pos, ':', line_len);
-        if (val) {
-            int hn_len = val - (hdr + pos);
-            val++;
-            while (val < hdr + header_end && *val == ' ') val++;
-            int hv_len = line_end - val;
-
-            if (hn_len == 14 && strncasecmp(hdr + pos, "Content-Length", 14) == 0) {
-                char cl_buf[32];
-                int cln = hv_len < 31 ? hv_len : 31;
-                memcpy(cl_buf, val, cln);
-                cl_buf[cln] = '\0';
-                *content_length = atoi(cl_buf);
-            } else if (hn_len == 17 && strncasecmp(hdr + pos, "Transfer-Encoding", 17) == 0) {
-                if (hv_len >= 7 && strncasecmp(val, "chunked", 7) == 0)
-                    *is_chunked = 1;
-            }
-        }
-        pos = line_end - hdr + 2;
-        if (pos >= header_end) break;
-    }
-}
-
-#define UPSTREAM_POOL_MAX 512
-
-typedef struct {
-    char host[128];
-    int port;
-    int fd;
-} UpstreamConn;
-
-static UpstreamConn upstream_pool[UPSTREAM_POOL_MAX];
-static int upstream_pool_count = 0;
-static void *upstream_pool_mutex = NULL;
-
-static int socket_is_alive(int fd) {
-    if (fd < 0) return 0;
-    char buf[1];
-#ifdef MSG_PEEK
-#ifdef _WIN32
-    u_long mode = 1;
-    ioctlsocket(fd, FIONBIO, &mode);
-    int r = recv(fd, buf, 1, MSG_PEEK);
-    int err = WSAGetLastError();
-    if (r == 0 || (r < 0 && err != WSAEWOULDBLOCK)) return 0;
-#else
-    int r = recv(fd, buf, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) return 0;
-#endif
-#endif
-    return 1;
-}
-
-static int upstream_get_conn(const char *host, int port) {
-    int fd = ar_socket_create(1);
-    if (fd < 0) return -1;
-    if (ar_socket_connect(fd, host, (uint16_t)port) < 0) {
-        ar_socket_close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static void upstream_release_conn(const char *host, int port, int fd, int keep_alive) {
-    (void)host; (void)port; (void)keep_alive;
-    if (fd >= 0) ar_socket_close(fd);
+    return pos;
 }
 
 int arws_stream_proxy_forward(ClientConnection *conn, HttpRequest *req,
                               const char *target_url) {
-    char host[256];
-    int port;
+    if (!conn || !req || !target_url) return -1;
 
-    if (parse_target(target_url, host, sizeof(host), &port) < 0) {
-        arws_send_502(conn, "Bad Gateway");
+    int is_unix = 0;
+    char host_or_path[256];
+    int port = 80;
+    if (parse_target_url(target_url, &is_unix, host_or_path, sizeof(host_or_path), &port) < 0) {
         return -1;
     }
 
-    int target_fd = upstream_get_conn(host, port);
-    if (target_fd < 0) { arws_send_502(conn, "Bad Gateway"); return -1; }
+    int raw_len = arws_build_http_request(conn, req, tl_req_buf, (int)sizeof(tl_req_buf));
+    if (raw_len <= 0) return -1;
 
-    size_t req_body_len = req->body_length_in_buffer > 0 ? (size_t)req->body_length_in_buffer : 0;
-    size_t raw_buf_size = req_body_len + 65536;
-    unsigned char *raw_buf = (unsigned char *)ar_mem_alloc(raw_buf_size);
-    if (!raw_buf) {
-        ar_socket_close(target_fd);
-        arws_send_502(conn, "Bad Gateway (OOM)");
-        return -1;
-    }
-    int raw_len = arws_build_http_request(conn, req, raw_buf, (int)raw_buf_size);
-    if (raw_len <= 0) {
-        ar_mem_free(raw_buf);
-        ar_socket_close(target_fd);
-        arws_send_502(conn, "Bad Gateway (Build Request Failed)");
-        return -1;
-    }
-
-    alri_print(CYN "[ARWS-PROXY]" RST " forward: target=%s, raw_len=%d, host=%s, path=%s\n",
+    ARWS_TRACE(CYN "[ARWS-PROXY]" RST " forward: target=%s, raw_len=%d, host=%s, path=%s\n",
                target_url, raw_len, req->host, req->path);
-    int sent = 0;
-    while (sent < raw_len) {
-        int n = ar_socket_send(target_fd, (const char*)raw_buf + sent, raw_len - sent);
-        if (n <= 0) {
-            alri_print(RED "[ARWS-PROXY]" RST " pool socket send failed (n=%d), retrying clean connect to %s:%d...\n", n, host, port);
-            ar_socket_close(target_fd);
-            target_fd = ar_socket_create(1);
-            if (target_fd < 0 || ar_socket_connect(target_fd, host, (uint16_t)port) < 0) {
-                alri_print(RED "[ARWS-PROXY]" RST " retry connect to %s:%d failed\n", host, port);
-                if (target_fd >= 0) ar_socket_close(target_fd);
-                ar_mem_free(raw_buf);
-                arws_send_502(conn, "Bad Gateway (Upstream Connect Failed)");
-                return -1;
-            }
-            sent = 0;
-            while (sent < raw_len) {
-                int r = ar_socket_send(target_fd, (const char*)raw_buf + sent, raw_len - sent);
-                if (r <= 0) {
-                    alri_print(RED "[ARWS-PROXY]" RST " retry send failed (r=%d)\n", r);
-                    ar_mem_free(raw_buf);
-                    ar_socket_close(target_fd);
-                    arws_send_502(conn, "Bad Gateway (Upstream Send Failed)");
-                    return -1;
-                }
-                sent += r;
-            }
-            break;
+
+    int target_fd = pool_acquire_conn(is_unix, host_or_path, port);
+    if (target_fd < 0) return -1;
+
+    if (send_all(target_fd, tl_req_buf, raw_len) < 0) {
+        ARWS_TRACE(RED "[ARWS-PROXY]" RST " pool socket send failed, retrying clean connect...\n");
+        ar_socket_close(target_fd);
+        target_fd = connect_upstream(is_unix, host_or_path, port);
+        if (target_fd < 0 || send_all(target_fd, tl_req_buf, raw_len) < 0) {
+            if (target_fd >= 0) ar_socket_close(target_fd);
+            return -1;
         }
-        sent += n;
-    }
-    ar_mem_free(raw_buf);
-
-    int client_fd = server_conn_get_fd(conn);
-    if (client_fd < 0) {
-        ar_socket_close(target_fd);
-        arws_send_502(conn, "Bad Gateway (Invalid Client FD)");
-        return -1;
-    }
-
-    unsigned char *resp_buf = (unsigned char *)ar_mem_alloc(ARWS_STREAM_BUF_SIZE);
-    if (!resp_buf) {
-        ar_socket_close(target_fd);
-        arws_send_502(conn, "Bad Gateway (OOM)");
-        return -1;
     }
 
     int total = 0;
     int header_end = -1;
-    fd_set rfds;
-    struct timeval tv;
-
-    while (total < ARWS_STREAM_BUF_SIZE) {
-        FD_ZERO(&rfds);
-        FD_SET(target_fd, &rfds);
-        tv.tv_sec = 5;
-        tv.tv_usec = 0;
-        int r = eintr_select(target_fd + 1, &rfds, &tv);
+    while (total < (int)sizeof(tl_resp_buf)) {
+        int r = poll_read_single(target_fd, ARWS_STREAM_TIMEOUT_MS);
         if (r <= 0) {
-            alri_print(RED "[ARWS-PROXY]" RST " select timeout/error r=%d (total=%d)\n", r, total);
+            ARWS_TRACE(RED "[ARWS-PROXY]" RST " poll timeout/error r=%d (total=%d)\n", r, total);
             break;
         }
-
-        int n = eintr_recv(target_fd, resp_buf + total, ARWS_STREAM_BUF_SIZE - total);
+        int n = ar_socket_recv(target_fd, tl_resp_buf + total, (int)sizeof(tl_resp_buf) - total);
         if (n <= 0) {
-            alri_print(RED "[ARWS-PROXY]" RST " recv returned n=%d (total=%d)\n", n, total);
+            ARWS_TRACE(RED "[ARWS-PROXY]" RST " recv returned n=%d (total=%d)\n", n, total);
             break;
         }
-        int newly = total;
         total += n;
-
-        for (int i = newly > 3 ? newly - 3 : 0; i < total - 3; i++) {
-            if (resp_buf[i] == '\r' && resp_buf[i+1] == '\n' &&
-                resp_buf[i+2] == '\r' && resp_buf[i+3] == '\n') {
-                header_end = i + 4;
-                break;
-            }
-        }
+        header_end = find_header_end(tl_resp_buf, total);
         if (header_end >= 0) break;
     }
 
-    alri_print(CYN "[ARWS-PROXY]" RST " response header_end=%d, total=%d\n", header_end, total);
-
-    if (header_end < 0 || total <= 0) {
-        ar_mem_free(resp_buf);
+    if (header_end < 0) {
         ar_socket_close(target_fd);
-        arws_send_502(conn, "Upstream error (No Response Headers)");
         return -1;
     }
 
-    server_conn_write(conn, resp_buf, total);
+    ARWS_TRACE(CYN "[ARWS-PROXY]" RST " response header_end=%d, total=%d\n", header_end, total);
 
-    int is_websocket, is_chunked, content_length;
-    parse_response_headers(resp_buf, header_end,
-                           &is_websocket, &is_chunked, &content_length);
-
-    if (is_websocket) {
-        int closes = 0;
-        while (!closes) {
-            FD_ZERO(&rfds);
-            FD_SET(target_fd, &rfds);
-            FD_SET(client_fd, &rfds);
-            int maxfd = (target_fd > client_fd) ? target_fd : client_fd;
-            tv.tv_sec = ARWS_STREAM_TIMEOUT_MS / 1000;
-            tv.tv_usec = 0;
-
-            int r = eintr_select(maxfd + 1, &rfds, &tv);
-            if (r <= 0) break;
-
-            if (FD_ISSET(target_fd, &rfds)) {
-                int n = eintr_recv(target_fd, resp_buf, ARWS_STREAM_BUF_SIZE);
-                if (n <= 0) break;
-                int ws = 0;
-                while (ws < n) {
-                    int w = server_conn_write(conn, resp_buf + ws, n - ws);
-                    if (w <= 0) { closes = 1; break; }
-                    ws += w;
-                }
-            }
-            if (closes) break;
-
-            if (FD_ISSET(client_fd, &rfds)) {
-                if (pipe_data(client_fd, target_fd, &closes) <= 0) break;
-            }
-        }
-    } else if (content_length >= 0) {
-        int body_done = total - header_end;
-        while (body_done < content_length) {
-            FD_ZERO(&rfds);
-            FD_SET(target_fd, &rfds);
-            tv.tv_sec = ARWS_STREAM_TIMEOUT_MS / 1000;
-            tv.tv_usec = 0;
-            int r = eintr_select(target_fd + 1, &rfds, &tv);
-            if (r <= 0) break;
-
-            int n = eintr_recv(target_fd, resp_buf, ARWS_STREAM_BUF_SIZE);
-            if (n <= 0) break;
-
-            int remain = content_length - body_done;
-            int to_write = n < remain ? n : remain;
-            if (to_write > 0) {
-                int ws = 0;
-                while (ws < to_write) {
-                    int w = server_conn_write(conn, resp_buf + ws, to_write - ws);
-                    if (w <= 0) break;
-                    ws += w;
-                }
-                body_done += ws;
-                if (ws < to_write) break;
-            }
-            if (body_done >= content_length) break;
-        }
-    } else {
-        while (1) {
-            FD_ZERO(&rfds);
-            FD_SET(target_fd, &rfds);
-            tv.tv_sec = ARWS_STREAM_TIMEOUT_MS / 1000;
-            tv.tv_usec = 0;
-            int r = eintr_select(target_fd + 1, &rfds, &tv);
-            if (r <= 0) break;
-
-            int n = eintr_recv(target_fd, resp_buf, ARWS_STREAM_BUF_SIZE);
-            if (n <= 0) break;
-
-            int ws = 0;
-            while (ws < n) {
-                int w = server_conn_write(conn, resp_buf + ws, n - ws);
-                if (w <= 0) break;
-                ws += w;
-            }
-        }
+    int status = parse_status_code(tl_resp_buf, header_end);
+    int is_head = (strcasecmp(req->method, "HEAD") == 0);
+    int chunked = is_chunked_encoding(tl_resp_buf, header_end);
+    long content_len = parse_content_length(tl_resp_buf, header_end);
+    if (content_len == -2L || (chunked && content_len >= 0)) {
+        ar_socket_close(target_fd);
+        return -1;
     }
 
-    ar_mem_free(resp_buf);
-    upstream_release_conn(host, port, target_fd, 0);
+    int no_body = is_head || status == 204 || status == 304 || status == 101;
+    int upstream_close = response_has_connection_close(tl_resp_buf, header_end);
+    int body_avail = total - header_end;
+    int write_end = total;
+
+    if (no_body) {
+        write_end = header_end;
+        if (body_avail > 0) upstream_close = 1; /* illegal body: never pool */
+        body_avail = 0;
+    } else if (!chunked && content_len >= 0 && (long)body_avail > content_len) {
+        /* Never forward bytes past Content-Length (pipelined response). */
+        write_end = header_end + (int)content_len;
+        body_avail = (int)content_len;
+        upstream_close = 1;
+    }
+
+    if (write_end > 0 &&
+        server_conn_write(conn, (const char *)tl_resp_buf, write_end) < 0) {
+        ar_socket_close(target_fd);
+        return -1;
+    }
+
+    if (status == 101) {
+        /* Protocol upgrade: the current engine does not tunnel; close cleanly. */
+        ar_socket_close(target_fd);
+        return 0;
+    }
+
+    uint64_t body_sent = (uint64_t)body_avail;
+
+    if (no_body) {
+        /* HEAD / 204 / 304 carry no body regardless of Content-Length. */
+    } else if (chunked) {
+        ChunkParser cp;
+        chunk_parser_reset(&cp);
+        int done = 0;
+        int consumed = chunk_feed(&cp, tl_resp_buf + header_end, body_avail, &done);
+        if (consumed < body_avail) upstream_close = 1;
+        while (!done && cp.state != CH_ERROR) {
+            int r = poll_read_single(target_fd, ARWS_STREAM_TIMEOUT_MS);
+            if (r <= 0) { upstream_close = 1; break; }
+            int n = ar_socket_recv(target_fd, tl_resp_buf, (int)sizeof(tl_resp_buf));
+            if (n <= 0) { upstream_close = 1; break; }
+            consumed = chunk_feed(&cp, tl_resp_buf, n, &done);
+            if (consumed > 0 &&
+                server_conn_write(conn, (const char *)tl_resp_buf, consumed) < 0) {
+                ar_socket_close(target_fd);
+                return -1;
+            }
+            if (consumed < n) { upstream_close = 1; break; }
+        }
+        if (cp.state == CH_ERROR) upstream_close = 1;
+        /* Conservative: do not pool an upstream whose chunk stream we stopped
+         * observing at the terminating chunk. */
+        upstream_close = 1;
+    } else if (content_len >= 0) {
+        while (body_sent < (uint64_t)content_len) {
+            uint64_t need = (uint64_t)content_len - body_sent;
+            int want = (need > (uint64_t)sizeof(tl_resp_buf))
+                           ? (int)sizeof(tl_resp_buf)
+                           : (int)need;
+            int r = poll_read_single(target_fd, ARWS_STREAM_TIMEOUT_MS);
+            if (r <= 0) { upstream_close = 1; break; }
+            int n = ar_socket_recv(target_fd, tl_resp_buf, want);
+            if (n <= 0) { upstream_close = 1; break; }
+            body_sent += (uint64_t)n;
+            if (server_conn_write(conn, (const char *)tl_resp_buf, n) < 0) {
+                ar_socket_close(target_fd);
+                return -1;
+            }
+        }
+    } else {
+        /* EOF-delimited response: the client connection must close to delimit. */
+        server_conn_set_keepalive(conn, 0);
+        while (1) {
+            int r = poll_read_single(target_fd, ARWS_STREAM_TIMEOUT_MS);
+            if (r <= 0) break;
+            int n = ar_socket_recv(target_fd, tl_resp_buf, (int)sizeof(tl_resp_buf));
+            if (n <= 0) break;
+            if (server_conn_write(conn, (const char *)tl_resp_buf, n) < 0) {
+                ar_socket_close(target_fd);
+                return -1;
+            }
+        }
+        upstream_close = 1;
+    }
+
+    if (upstream_close) {
+        ar_socket_close(target_fd);
+    } else {
+        pool_release_conn(is_unix, host_or_path, port, target_fd);
+    }
     return 0;
 }

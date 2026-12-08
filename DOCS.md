@@ -31,6 +31,7 @@
   - [4.13 IPC Control Plane (ipc_pipe)](#413-ipc-control-plane)
   - [4.14 Legacy BEMF & API Plugin (bemf + api)](#414-legacy-bemf--api-plugin)
   - [4.15 Utilities & HTTP Responses (arws_utils)](#415-utilities--http-responses)
+  - [4.16 Modern Protocols — HTTP/2, HTTP/3, Early Hints (proto)](#416-modern-protocols--http2-http3-early-hints)
 - [5. IPC Protocol Specification](#5-ipc-protocol-specification)
 - [6. Security Model](#6-security-model)
 - [7. Operational Guide & CLI Reference](#7-operational-guide--cli-reference)
@@ -144,6 +145,7 @@ The configuration file is located at `arcore/storage/arws/arws.cfg` (resolved vi
 | `global_mode` | string | `"production"` | Global operational mode: `production`, `test`, or `maintenance` |
 | `maintenance_ips` | JSON array | `[]` | IPs allowed to bypass maintenance mode |
 | `cache_ttl` | int | `60` | Cache entry time-to-live in seconds |
+| `early_hints` | bool | `0` | Emit `103 Early Hints` (ARWE engine preload) on HTTP/1.1 HTML routes |
 
 ### 3.2 Environment Variables
 
@@ -731,6 +733,50 @@ typedef struct {
 | `arws_send_json(conn, status, json)` | any | Send JSON response with proper Content-Type |
 | `arws_send_error(conn, status, msg)` | any | Send JSON error: `{"error": "msg"}` |
 | `arws_serve_file(conn, path, type)` | 200 | Serve file from disk |
+
+---
+
+### 4.16 Modern Protocols — HTTP/2, HTTP/3, Early Hints
+
+**Files**: `src/proto/arws_proto.h`, `arws_proto.c`, `arws_h2.c`, `arws_h3.c`, `arws_early_hints.c`
+
+**Purpose**: SPEC-07 protocol layer. A pluggable driver normalizes HTTP/2 and HTTP/3 requests into the canonical HTTP/1.1 pipeline (headers + body), so routing, rate limiting, cache and memfd dispatch are reused unchanged. The HTTP/1.1 response produced by the pipeline is captured per connection and re-framed by the protocol driver.
+
+#### SPEC-07 limits (`arws_proto.h`)
+
+| Constant | Value | Meaning |
+|---|---:|---|
+| `ARWS_H2_MAX_CONCURRENT_STREAMS` | 100 | Advertised SETTINGS limit |
+| `ARWS_H2_MAX_HEADER_LIST_SIZE` | 32768 | Maximum header list |
+| `ARWS_H2_MAX_RST_PER_SEC` | 50 | Rapid Reset threshold (CVE-2023-44487) |
+| `ARWS_H3_MAX_AMPLIFICATION` | 3 | QUIC anti-amplification factor (RFC 9000) |
+
+#### HTTP/2 (`arws_h2.c`)
+
+- `nghttp2` session with memory callbacks fed by the worker `ArPoll`.
+- `arws_h2_session_new/free/read/write/want_write/is_closed`.
+- Each request is converted to a synthetic HTTP/1.1 request (`h2_build_synthetic`), dispatched by `arws_dispatch`, and the captured HTTP/1.1 response is converted to HEADERS/DATA frames.
+- `HEAD` sends real `content-length` with no DATA.
+- More than 50 stream resets with a non-`NO_ERROR` code in one second emits `GOAWAY` with `NGHTTP2_ENHANCE_YOUR_CALM`.
+- ALPN `h2` is advertised on the TLS listener.
+
+#### HTTP/3 (`arws_h3.c`)
+
+- QUIC transport via `ngtcp2` + `nghttp3`, TLS 1.3 via `libngtcp2_crypto_ossl`.
+- One UDP socket per worker (`SO_REUSEPORT`), owned by the `ArPoll` loop; timers drive loss detection/PTO.
+- Connection lookup by remote 4-tuple; streams are dispatched outside nghttp3 callbacks.
+- HMAC-SHA256 retry-token helpers (`arws_h3_token_issue/verify`, exported for tests) and a hard `sent <= 3 * received` anti-amplification rule.
+- ALPN `h3` is negotiated inside the QUIC TLS context.
+
+#### 103 Early Hints (`arws_early_hints.c`)
+
+- `arws_early_hints_build()` serializes `HTTP/1.1 103 Early Hints` + `Link:` values, rejecting CRLF/overflow.
+- `arws_early_hints_send()` is a no-op unless the connection is HTTP/1.1 (raw 103 must never leak into h2/h3 framing).
+- Enabled by `early_hints=1`; emitted by the dispatcher for ARWE HTML routes.
+
+#### Body handling
+
+Framed protocols deliver length-delimited bodies. Before dispatch, `proto_dispatch_captured()` copies the body into a slot-owned NUL-terminated buffer (`heap_body`) because the HTTP/1.1 pipeline and application handlers treat `req->body` as a C string. Oversized bodies are rejected with `413 Payload Too Large` (same 16 KiB pipeline limit as HTTP/1.1).
 
 ---
 

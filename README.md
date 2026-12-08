@@ -24,6 +24,9 @@
 - 🛡️ **Rate Limiting** — Per-IP and per-route configurable rate limiting
 - 🧊 **Response Caching** — In-memory cache for static and dynamic responses
 - 🔒 **TLS Termination** — Native OpenSSL integration for HTTPS endpoints
+- 🚀 **HTTP/2 & HTTP/3** — ALPN `h2` over TLS and HTTP/3 over QUIC (`ngtcp2`/`nghttp3`), with per-worker UDP `SO_REUSEPORT`
+- ⚡ **103 Early Hints** — Optional preload hints for ARWE HTML routes (HTTP/1.1), toggleable via `early_hints`
+- 🛡️ **Protocol Hardening** — Anti-Rapid Reset (CVE-2023-44487), QUIC 3× anti-amplification, strict CL/TE parsing
 - 📡 **Gateway Mode** — Acts as the central API gateway for all ALRIOS services
 - 🏠 **Built-in Home** — Default landing page and 404/maintenance pages
 

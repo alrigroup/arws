@@ -60,6 +60,11 @@ arws/
     ├── router_ex.c           # Extended router with path specificity ranking and wildcards
     ├── dispatcher.c          # Central request dispatcher (cache lookup, upstream routing)
     ├── server.c / server.h   # Core non-blocking HTTP 1.1 / TLS socket engine with ArPoll
+    ├── proto/arws_proto.h    # SPEC-07 contract: h2/h3 limits, request/response views, ALPN
+    ├── proto/arws_proto.c    # ALPN selection and wire preference list
+    ├── proto/arws_h2.c       # HTTP/2 session (nghttp2), dispatch bridge, anti-Rapid Reset
+    ├── proto/arws_h3.c       # HTTP/3 over QUIC (ngtcp2 + nghttp3 + OpenSSL)
+    ├── proto/arws_early_hints.c # 103 Early Hints serialization (HTTP/1.1 only)
     └── arws_utils.c / .h     # Standardized HTTP response generators (200 to 503, sendfile)
 ```
 
@@ -69,13 +74,17 @@ arws/
 
 ### 3.1 Compilation as Shared Library (`libarws.arlib`)
 ```bash
-gcc -shared -fPIC -O2 \
-  -Isrc -I../../ALRIOS/core -I../../ALRIOS/arkernel/include -I../../ALRIOS/arkernel/ipc -I../../ALRIOS/arkernel/os/include \
+gcc -shared -fPIC -std=c11 -O2 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
+  -Isrc -Isrc/proto -I../../ALRIOS/core -I../../ALRIOS/arkernel/include -I../../ALRIOS/arkernel/ipc -I../../ALRIOS/arkernel/os/include \
   -o libarws.arlib \
   src/arws_entry.c src/arws_gateway.c src/arws_utils.c src/arws_config.c src/arws_ratelimit.c \
   src/arws_session.c src/arws_cache.c src/arws_proxy.c src/arws_stream_proxy.c src/arws_upstream.c \
   src/arws_health.c src/modes.c src/router_ex.c src/registry.c src/dispatcher.c src/server.c src/cJSON.c \
-  -L../../ALRIOS/arcore/lib -larkernel -lssl -lcrypto -lpthread
+  src/arws_conn_wheel.c \
+  src/proto/arws_proto.c src/proto/arws_early_hints.c src/proto/arws_h2.c src/proto/arws_h3.c \
+  -L../../ALRIOS/arcore/lib -L../../ALRIOS/build-linux/src \
+  -larkernel -larhal -larlog -laripc_v2 -larfds \
+  -lnghttp2 -lngtcp2_crypto_ossl -lngtcp2 -lnghttp3 -lssl -lcrypto -lpthread
 ```
 
 ### 3.2 Operational CLI Commands (Dispatched via `alrios arws`)
@@ -103,6 +112,11 @@ Autonomous AI Agents operating within this codebase must strictly observe these 
 - ❌ **NEVER cache HTTP responses containing `Set-Cookie`**: Responses carrying session cookies must never be stored in `arws_cache` (`response_has_set_cookie` invariant) to prevent account hijacking.
 - ❌ **NEVER trust `X-Forwarded-For` without CIDR validation**: The client IP must only be resolved from forwarded headers if the immediate peer IP matches an entry in `ARWS_TRUSTED_PROXY`.
 - ❌ **NEVER allow unescaped CRLF characters in HTTP response headers**: All header keys and values must be stripped of `\r` and `\n` before emission to eliminate HTTP Response Splitting attacks.
+- ❌ **NEVER emit raw HTTP/1.1 `103 Early Hints` on h2/h3 connections**: `arws_early_hints_send()` must gate on `server_conn_proto_version() == ARWS_PROTO_HTTP1`; framed protocols need their own framing.
+- ❌ **NEVER hand a length-delimited framed body to the HTTP/1.1 pipeline as a C string**: `proto_dispatch_captured()` must stage a NUL-terminated copy (`heap_body`) before dispatch. H2/H3 bodies have no terminating NUL.
+- ❌ **NEVER create/bind/close the HTTP/3 UDP socket with raw syscalls**: use the HAL (`ar_socket_create`, `ar_socket_reuseaddr/reuseport`, `ar_socket_set_nonblock`, `ar_socket_bind`, `ar_socket_close`). Only datagram send/recv use POSIX primitives because the HAL exposes stream send/recv only.
+- ❌ **NEVER raise the Rapid Reset threshold above 50 resets/second**: `ARWS_H2_MAX_RST_PER_SEC` is a SPEC-07 security invariant; exceeding it must emit `GOAWAY` with `NGHTTP2_ENHANCE_YOUR_CALM`.
+- ❌ **NEVER advertise `h3` on the TCP TLS listener**: `h3` is negotiated inside the QUIC TLS context (`arws_h3.c`); TCP ALPN advertises only `h2`/`http/1.1`.
 
 ---
 

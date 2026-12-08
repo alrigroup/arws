@@ -6,6 +6,9 @@
  * and at: https://github.com/alrigroup/licenses/tree/main
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "arws_gateway.h"
 #include "arws_utils.h"
 #include "arws_config.h"
@@ -17,12 +20,20 @@
 #include "arws_health.h"
 #include "ipc/ipc.h"
 #include "ar_ipc.h"
+#include "alrios/fd_pass.h"
 #include "log.h"
 #include "aros_hal.h"
 #include <string.h>
+#ifndef _WIN32
+#include <strings.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdatomic.h>
 
 /* Safe append helper eliminating overflowing-snprintf vulnerabilities (CWE-131, CWE-120) */
 static void append_resp(char *buf, size_t buf_size, int *cur_len, const char *fmt, ...) {
@@ -44,11 +55,19 @@ static void append_resp(char *buf, size_t buf_size, int *cur_len, const char *fm
 
 #ifdef _WIN32
 #include <winsock2.h>
-#else
-#include <sys/socket.h>
 #endif
 
 #define ARWS_ADMIN_PORT 9500
+#define GW_QUERY_FD_MAX 65536
+
+/* Per-connection context shared by the TCP 9500 and authenticated AF_UNIX
+ * control channels. Privileged IPC opcodes require is_unix_auth == 1. */
+typedef struct {
+    int      fd;
+    int      is_unix_auth;
+    uint32_t peer_uid;
+    uint32_t peer_pid;
+} ClientCtx;
 
 extern void arws_route_init(void);
 extern void arws_registry_init(void);
@@ -58,11 +77,6 @@ static void handler_func(ClientConnection *conn, HttpRequest *req) {
        X-Forwarded-For / CF-Connecting-IP are only honored when the real
        peer is in ARWS_TRUSTED_PROXY. */
     const char *client_ip = server_get_client_ip(conn);
-
-    if (!arws_ratelimit_check(client_ip, req->host, req->path)) {
-        arws_send_429(conn, "Rate limit exceeded");
-        return;
-    }
 
     const char *effective_mode = arws_config_get_effective_mode(req->host, req->path, client_ip);
 
@@ -74,13 +88,22 @@ static void handler_func(ClientConnection *conn, HttpRequest *req) {
     arws_dispatch(conn, req, effective_mode);
 }
 
-static int gateway_running = 0;
+static _Atomic int gateway_running = 0;
 static int admin_server_fd = -1;
+static int unix_server_fd = -1;
 static int admin_client_fds[AR_IPC_MAX_CLIENTS];
 static int admin_client_count = 0;
 static void *admin_mutex = NULL;
-static void *admin_thread = NULL;
 static void *accept_thread = NULL;
+static void *unix_accept_thread = NULL;
+static ar_ipc_acl_registry_t g_unix_acl;
+static _Atomic int active_client_threads = 0;
+
+/* Large scratch buffers are thread-local instead of stack-resident to keep
+ * per-connection stack usage far below 64 KiB. */
+static _Thread_local unsigned char gw_raw_resp[AR_IPC_BUF_SIZE];
+static _Thread_local unsigned char gw_resp_buf[AR_IPC_BUF_SIZE];
+static _Thread_local ar_ipc_memfd_manifest_t gw_mf_copy;
 
 /* Internal name -> fd table so IPC_QUERY can target apps that register as
    proxy/stream routes (which are not backend-registered). */
@@ -110,54 +133,100 @@ static int dispatch_locks[ARWS_MAX_BACKENDS];
 static void *dispatch_mutex = NULL;
 static void *dispatch_cond = NULL;
 
-static int query_locks_ensure(int fd) {
-    if (fd >= 0 && fd < query_locks_max && fd < query_resp_slots_max) return 0;
-    int new_max = (fd + 256) & ~255;
-    if (new_max < 64) new_max = 64;
-    int *nl = (int *)realloc(query_locks, (size_t)new_max * sizeof(int));
-    if (!nl) return -1;
-    if (new_max > query_locks_max)
-        memset(nl + query_locks_max, 0, (size_t)(new_max - query_locks_max) * sizeof(int));
-    query_locks = nl;
-    query_locks_max = new_max;
+/* Grow the per-fd lock/response arrays. Caller MUST hold query_mutex. The
+ * maxima are committed only after every allocation succeeds, and only after
+ * the caller-supplied fd is proven to be a sane, bounded descriptor. */
+static int query_locks_ensure_locked(int fd) {
+    if (fd < 0 || fd >= GW_QUERY_FD_MAX) return -1;
+    if (fd < query_locks_max && fd < query_resp_slots_max) return 0;
 
-    QueryRespSlot *ns = (QueryRespSlot *)realloc(query_resp_slots, (size_t)new_max * sizeof(QueryRespSlot));
-    if (!ns) return -1;
-    if (new_max > query_resp_slots_max)
-        memset(ns + query_resp_slots_max, 0, (size_t)(new_max - query_resp_slots_max) * sizeof(QueryRespSlot));
-    query_resp_slots = ns;
-    query_resp_slots_max = new_max;
-    return 0;
+    int want = fd + 256;
+    if (want <= fd) return -1;
+    if (want > GW_QUERY_FD_MAX) want = GW_QUERY_FD_MAX;
+    if (want <= fd) return -1;
+
+    size_t lbytes = (size_t)want * sizeof(int);
+    size_t sbytes = (size_t)want * sizeof(QueryRespSlot);
+    if (lbytes / sizeof(int) != (size_t)want ||
+        sbytes / sizeof(QueryRespSlot) != (size_t)want) {
+        return -1;
+    }
+
+    int *nl = NULL;
+    QueryRespSlot *ns = NULL;
+
+    if (want > query_locks_max) {
+        nl = (int *)ar_mem_alloc(lbytes);
+        if (!nl) return -1;
+        if (query_locks && query_locks_max > 0) {
+            memcpy(nl, query_locks, (size_t)query_locks_max * sizeof(int));
+        }
+        memset(nl + query_locks_max, 0,
+               (size_t)(want - query_locks_max) * sizeof(int));
+    }
+    if (want > query_resp_slots_max) {
+        ns = (QueryRespSlot *)ar_mem_alloc(sbytes);
+        if (!ns) {
+            if (nl) ar_mem_free(nl);
+            return -1;
+        }
+        if (query_resp_slots && query_resp_slots_max > 0) {
+            memcpy(ns, query_resp_slots,
+                   (size_t)query_resp_slots_max * sizeof(QueryRespSlot));
+        }
+        memset(ns + query_resp_slots_max, 0,
+               (size_t)(want - query_resp_slots_max) * sizeof(QueryRespSlot));
+    }
+
+    if (nl) {
+        ar_mem_free(query_locks);
+        query_locks = nl;
+        query_locks_max = want;
+    }
+    if (ns) {
+        ar_mem_free(query_resp_slots);
+        query_resp_slots = ns;
+        query_resp_slots_max = want;
+    }
+    return (fd < query_locks_max && fd < query_resp_slots_max) ? 0 : -1;
 }
 
-static void query_lock_fd(int fd) {
-    if (fd < 0) return;
+static int query_lock_fd(int fd) {
+    if (fd < 0 || fd >= GW_QUERY_FD_MAX) return -1;
     if (!query_mutex) query_mutex = ar_mutex_create();
     if (!query_cond) query_cond = ar_cond_create();
+    if (!query_mutex || !query_cond) return -1;
 
     ar_mutex_lock(query_mutex);
-    while (gateway_running) {
-        if (query_locks_ensure(fd) == 0 && query_locks[fd] == 0) {
+    while (atomic_load_explicit(&gateway_running, memory_order_acquire)) {
+        if (query_locks_ensure_locked(fd) != 0) {
+            ar_mutex_unlock(query_mutex);
+            return -1;
+        }
+        if (query_locks[fd] == 0) {
             query_locks[fd] = 1;
             query_resp_slots[fd].has_response = 0;
             query_resp_slots[fd].resp_type = 0;
             query_resp_slots[fd].resp_len = 0;
             ar_mutex_unlock(query_mutex);
-            return;
+            return 0;
         }
         ar_cond_wait(query_cond, query_mutex);
     }
     ar_mutex_unlock(query_mutex);
+    return -1;
 }
 
 static void query_unlock_fd(int fd) {
-    if (fd < 0 || fd >= query_locks_max) return;
+    if (fd < 0 || fd >= GW_QUERY_FD_MAX) return;
     if (!query_mutex) return;
     ar_mutex_lock(query_mutex);
-    query_locks[fd] = 0;
-    query_resp_slots[fd].has_response = 0;
-    query_resp_slots[fd].resp_type = 0;
-    query_resp_slots[fd].resp_len = 0;
+    if (query_locks_ensure_locked(fd) == 0) {
+        query_locks[fd] = 0;
+        query_resp_slots[fd].has_response = 0;
+        query_resp_slots[fd].resp_type = 0;
+        query_resp_slots[fd].resp_len = 0;
+    }
     if (query_cond) ar_cond_signal(query_cond);
     ar_mutex_unlock(query_mutex);
 }
@@ -186,15 +255,6 @@ void arws_dispatch_unlock(int backend_id) {
     dispatch_locks[backend_id] = 0;
     if (dispatch_cond) ar_cond_signal(dispatch_cond);
     ar_mutex_unlock(dispatch_mutex);
-}
-
-static int is_query_locked(int fd) {
-    if (fd < 0 || !query_mutex) return 0;
-    int locked;
-    ar_mutex_lock(query_mutex);
-    locked = (fd < query_locks_max && query_locks) ? query_locks[fd] : 0;
-    ar_mutex_unlock(query_mutex);
-    return locked;
 }
 
 static int add_client_fd(int fd) {
@@ -239,16 +299,14 @@ static void named_add(int fd, const char *name) {
     for (int i = 0; i < named_client_count; i++) {
         if (named_client_fds[i] == fd || match_app_alias(named_client_names[i], name)) {
             named_client_fds[i] = fd;
-            strncpy(named_client_names[i], name, sizeof(named_client_names[0]) - 1);
-            named_client_names[i][sizeof(named_client_names[0]) - 1] = '\0';
+            snprintf(named_client_names[i], sizeof(named_client_names[0]), "%s", name);
             ar_mutex_unlock(admin_mutex);
             return;
         }
     }
     if (named_client_count < AR_IPC_MAX_CLIENTS) {
         named_client_fds[named_client_count] = fd;
-        strncpy(named_client_names[named_client_count], name, sizeof(named_client_names[0]) - 1);
-        named_client_names[named_client_count][sizeof(named_client_names[0]) - 1] = '\0';
+        snprintf(named_client_names[named_client_count], sizeof(named_client_names[0]), "%s", name);
         named_client_count++;
     }
     ar_mutex_unlock(admin_mutex);
@@ -271,47 +329,122 @@ static void named_remove(int fd) {
     ar_mutex_lock(admin_mutex);
     for (int i = 0; i < named_client_count; i++) {
         if (named_client_fds[i] == fd) {
-            named_client_fds[i] = named_client_fds[--named_client_count];
-            strncpy(named_client_names[i], named_client_names[named_client_count],
-                    sizeof(named_client_names[0]) - 1);
-            named_client_names[i][sizeof(named_client_names[0]) - 1] = '\0';
+            int last = --named_client_count;
+            if (i != last) {
+                named_client_fds[i] = named_client_fds[last];
+                memmove(named_client_names[i], named_client_names[last],
+                        sizeof(named_client_names[0]));
+                named_client_names[i][sizeof(named_client_names[0]) - 1] = '\0';
+            }
             break;
         }
     }
     ar_mutex_unlock(admin_mutex);
 }
 
-static int peek_is_ipc_frame(int fd) {
-    fd_set rfds;
-    struct timeval tv;
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
+static int gw_hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
 
-    int ret = select(fd + 1, &rfds, NULL, NULL, &tv);
-    if (ret <= 0) return 0;
+/* Percent-decode once into out. Returns 0 on success, -1 on malformed escape
+ * or output overflow. A decoded NUL is rejected (cannot be represented). */
+static int gw_decode_once(const char *in, char *out, size_t out_sz) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] != '\0'; i++) {
+        if (in[i] == '%') {
+            int hi = gw_hexval((unsigned char)in[i + 1]);
+            int lo = (hi >= 0) ? gw_hexval((unsigned char)in[i + 2]) : -1;
+            if (hi < 0 || lo < 0) return -1;
+            unsigned char v = (unsigned char)((hi << 4) | lo);
+            if (v == 0x00) return -1;
+            if (o + 1 >= out_sz) return -1;
+            out[o++] = (char)v;
+            i += 2;
+        } else {
+            if (o + 1 >= out_sz) return -1;
+            out[o++] = in[i];
+        }
+    }
+    out[o] = '\0';
+    return 0;
+}
 
-    unsigned char peek[5];
-    int r;
-#ifdef _WIN32
-    r = recv((SOCKET)fd, (char*)peek, 5, MSG_PEEK);
-#else
-    r = recv(fd, peek, 5, MSG_PEEK);
-#endif
-    if (r <= 0) return -1;
-    if (r < 5) return 0;
-
-    uint32_t frame_len = ((uint32_t)peek[0] << 24) |
-                         ((uint32_t)peek[1] << 16) |
-                         ((uint32_t)peek[2] << 8) |
-                         ((uint32_t)peek[3]);
-    int type = peek[4];
-
-    if (frame_len > AR_IPC_BUF_SIZE || type < 1 || type > 25) {
-        return -1; /* Malformed or unknown non-IPC protocol: drop and close immediately */
+static int gw_decoded_safe(const char *s) {
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7F || c == '\\') return 0;
+        if (s[i] == '.' && s[i + 1] == '.') return 0;
     }
     return 1;
+}
+
+/* Multi-pass decode defeats single/double percent-encoded traversal and
+ * control-byte injection (%0d, %0a, %09, %7f, %00, %2e, %2f, %5c). */
+static int gw_path_safe(const char *p) {
+    if (!p || p[0] != '/') return 0;
+    if (!gw_decoded_safe(p)) return 0;
+
+    char cur[1024];
+    char next[1024];
+    if (strlen(p) >= sizeof(cur)) return 0;
+    snprintf(cur, sizeof(cur), "%s", p);
+
+    for (int pass = 0; pass < 3; pass++) {
+        if (strchr(cur, '%') == NULL) break;
+        if (gw_decode_once(cur, next, sizeof(next)) != 0) return 0;
+        if (!gw_decoded_safe(next)) return 0;
+        snprintf(cur, sizeof(cur), "%s", next);
+    }
+    /* A remaining escape after all passes is left to the origin, but the
+     * decoded form must already be traversal/control free. */
+    return gw_decoded_safe(cur);
+}
+
+static int gw_prefix_safe(const char *p) {
+    if (!p) return 0;
+    if (strcmp(p, "*") == 0) return 1;
+    if (strcmp(p, "/*") == 0) return 1;
+    return gw_path_safe(p);
+}
+
+static int gw_no_ctrl(const char *s) {
+    if (!s) return 1;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7F) return 0;
+    }
+    return 1;
+}
+
+/* Tokenize one whitespace-delimited field. Returns 1 on token, 0 at end,
+ * -1 when the field does not fit. */
+static int gw_next_token(const char **p, char *out, size_t out_sz) {
+    const char *s = *p;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '\0') { *p = s; return 0; }
+    size_t n = 0;
+    while (*s != '\0' && *s != ' ' && *s != '\t') {
+        if (n + 1 >= out_sz) return -1;
+        out[n++] = *s++;
+    }
+    out[n] = '\0';
+    *p = s;
+    return 1;
+}
+
+static int gw_parse_long(const char *s, long min_v, long max_v, long *out) {
+    if (!s || s[0] == '\0' || !out) return -1;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || v < min_v || v > max_v) {
+        return -1;
+    }
+    *out = v;
+    return 0;
 }
 
 static void handle_arws_query(int fd, const char *q, int len) {
@@ -322,7 +455,7 @@ static void handle_arws_query(int fd, const char *q, int len) {
         i++;
     }
 
-    char *resp = (char *)malloc(AR_IPC_BUF_SIZE);
+    char *resp = (char *)ar_mem_alloc(AR_IPC_BUF_SIZE);
     if (!resp) return;
     int rlen = 0;
 
@@ -341,7 +474,8 @@ static void handle_arws_query(int fd, const char *q, int len) {
             "  ping                                        - Check gateway control channel connectivity\n");
     } else if (strcmp(cmd, "cfg") == 0) {
         char sub[32] = {0};
-        if (sscanf(q + i, "%31s", sub) == 1 && strcmp(sub, "reload") == 0) {
+        const char *cp = q + i;
+        if (gw_next_token(&cp, sub, sizeof(sub)) == 1 && strcmp(sub, "reload") == 0) {
             arws_config_reload_from_disk();
             rlen = snprintf(resp, AR_IPC_BUF_SIZE, "arws config reloaded (path=%s)",
                             arws_config_get_path());
@@ -353,9 +487,16 @@ static void handle_arws_query(int fd, const char *q, int len) {
                strcmp(cmd, "test") == 0) {
         char host[128] = {0};
         char path[256] = {0};
-        int n = sscanf(q + i, "%127s %255s", host, path);
-        if (n >= 1 && host[0]) {
-            if (!path[0]) strncpy(path, "*", sizeof(path) - 1);
+        const char *mp = q + i;
+        int n = gw_next_token(&mp, host, sizeof(host));
+        if (n == 1 && gw_next_token(&mp, path, sizeof(path)) != 1) {
+            path[0] = '\0';
+        }
+        if (n == 1 && host[0]) {
+            if (!path[0]) {
+                path[0] = '*';
+                path[1] = '\0';
+            }
             if (arws_config_add_override(host, path, cmd) == 0) {
                 rlen = snprintf(resp, AR_IPC_BUF_SIZE, "override %s %s -> %s", host, path, cmd);
             } else {
@@ -378,65 +519,93 @@ static void handle_arws_query(int fd, const char *q, int len) {
         if (rlen <= 0) rlen = snprintf(resp, AR_IPC_BUF_SIZE, "no routes");
     } else if (strcmp(cmd, "upstream") == 0) {
         char subcmd[32] = {0};
-        int off = 0;
-        sscanf(q + i, "%31s%n", subcmd, &off);
-        const char *args = q + i + off;
+        const char *up = q + i;
+        if (gw_next_token(&up, subcmd, sizeof(subcmd)) != 1) {
+            subcmd[0] = '\0';
+        }
+        const char *args = up;
 
         if (strcmp(subcmd, "list") == 0) {
-            ArwsUpstreamPool pools[ARWS_MAX_POOLS];
-            int pcount = arws_upstream_get_all_pools(pools, ARWS_MAX_POOLS);
-            if (pcount == 0) {
-                rlen = snprintf(resp, AR_IPC_BUF_SIZE, "No upstream pools registered.\n");
+            ArwsUpstreamPool *pools =
+                (ArwsUpstreamPool *)ar_mem_alloc(sizeof(*pools) * ARWS_MAX_POOLS);
+            if (!pools) {
+                rlen = snprintf(resp, AR_IPC_BUF_SIZE, "out of memory");
             } else {
-                rlen = snprintf(resp, AR_IPC_BUF_SIZE, "UPSTREAM POOLS (%d):\n", pcount);
-                if (rlen < 0 || rlen >= AR_IPC_BUF_SIZE) rlen = AR_IPC_BUF_SIZE - 1;
-                for (int p = 0; p < pcount; p++) {
-                    ArwsUpstreamPool *up = &pools[p];
-                    const char *algo_str = (up->algo == ARWS_LB_ROUND_ROBIN) ? "round_robin" :
-                                           (up->algo == ARWS_LB_LEAST_CONN) ? "least_conn" :
-                                           (up->algo == ARWS_LB_IP_HASH) ? "ip_hash" : "weighted_round_robin";
-                    append_resp(resp, AR_IPC_BUF_SIZE, &rlen,
-                                "  Pool '@%s' [algo=%s, nodes=%d]:\n",
-                                up->name, algo_str, up->node_count);
-                    for (int n = 0; n < up->node_count; n++) {
-                        ArwsBackendNode *bn = &up->nodes[n];
+                int pcount = arws_upstream_get_all_pools(pools, ARWS_MAX_POOLS);
+                if (pcount == 0) {
+                    rlen = snprintf(resp, AR_IPC_BUF_SIZE, "No upstream pools registered.\n");
+                } else {
+                    rlen = snprintf(resp, AR_IPC_BUF_SIZE, "UPSTREAM POOLS (%d):\n", pcount);
+                    if (rlen < 0 || rlen >= AR_IPC_BUF_SIZE) rlen = AR_IPC_BUF_SIZE - 1;
+                    for (int p = 0; p < pcount; p++) {
+                        ArwsUpstreamPool *up = &pools[p];
+                        const char *algo_str = (up->algo == ARWS_LB_ROUND_ROBIN) ? "round_robin" :
+                                               (up->algo == ARWS_LB_LEAST_CONN) ? "least_conn" :
+                                               (up->algo == ARWS_LB_IP_HASH) ? "ip_hash" : "weighted_round_robin";
                         append_resp(resp, AR_IPC_BUF_SIZE, &rlen,
-                                    "    - %s:%d weight=%d conns=%d alive=%s backup=%s drain=%s reqs=%llu errs=%llu\n",
-                                    bn->host, bn->port, bn->weight, bn->active_conns,
-                                    bn->is_alive ? "UP" : "DOWN",
-                                    bn->is_backup ? "YES" : "NO",
-                                    bn->is_draining ? "YES" : "NO",
-                                    (unsigned long long)bn->total_requests,
-                                    (unsigned long long)bn->total_errors);
+                                    "  Pool '@%s' [algo=%s, nodes=%d]:\n",
+                                    up->name, algo_str, up->node_count);
+                        for (int n = 0; n < up->node_count; n++) {
+                            ArwsBackendNode *bn = &up->nodes[n];
+                            append_resp(resp, AR_IPC_BUF_SIZE, &rlen,
+                                        "    - %s:%d weight=%d conns=%d alive=%s backup=%s drain=%s reqs=%llu errs=%llu\n",
+                                        bn->host, bn->port, bn->weight, bn->active_conns,
+                                        bn->is_alive ? "UP" : "DOWN",
+                                        bn->is_backup ? "YES" : "NO",
+                                        bn->is_draining ? "YES" : "NO",
+                                        (unsigned long long)bn->total_requests,
+                                        (unsigned long long)bn->total_errors);
+                        }
                     }
                 }
+                ar_mem_free(pools);
             }
         } else if (strcmp(subcmd, "add") == 0) {
-            char pool_name[64] = {0};
-            char host[128] = {0};
-            int port = 0, weight = 1, backup = 0;
-            if (sscanf(args, "%63s %127s %d %d %d", pool_name, host, &port, &weight, &backup) >= 3) {
-                if (arws_upstream_add_node(pool_name, host, port, weight, backup) == 0) {
-                    rlen = snprintf(resp, AR_IPC_BUF_SIZE, "Node %s:%d added to pool '@%s' (weight=%d, backup=%d)",
-                                    host, port, pool_name, weight, backup);
-                } else {
-                    rlen = snprintf(resp, AR_IPC_BUF_SIZE, "Failed to add node to pool '@%s'", pool_name);
-                }
+            char tok[5][128];
+            int nt = 0;
+            const char *ap = args;
+            while (nt < 5) {
+                int r = gw_next_token(&ap, tok[nt], sizeof(tok[0]));
+                if (r != 1) break;
+                nt++;
+            }
+            long port = 0, weight = 1, backup = 0;
+            int ok = (nt >= 3) &&
+                     gw_parse_long(tok[2], 1, 65535, &port) == 0 &&
+                     (nt < 4 || gw_parse_long(tok[3], 0, 1000000, &weight) == 0) &&
+                     (nt < 5 || gw_parse_long(tok[4], 0, 1, &backup) == 0);
+            if (ok && arws_upstream_add_node(tok[0], tok[1], (int)port,
+                                             (int)weight, (int)backup) == 0) {
+                rlen = snprintf(resp, AR_IPC_BUF_SIZE,
+                                "Node %s:%ld added to pool '@%s' (weight=%ld, backup=%ld)",
+                                tok[1], port, tok[0], weight, backup);
+            } else if (ok) {
+                rlen = snprintf(resp, AR_IPC_BUF_SIZE, "Failed to add node to pool '@%s'", tok[0]);
             } else {
                 rlen = snprintf(resp, AR_IPC_BUF_SIZE, "usage: upstream add <pool> <host> <port> [weight=1] [backup=0]");
             }
         } else if (strcmp(subcmd, "drain") == 0) {
-            char pool_name[64] = {0};
-            char host[128] = {0};
-            int port = 0, drain = 1;
-            if (sscanf(args, "%63s %127s %d %d", pool_name, host, &port, &drain) >= 3) {
-                if (arws_upstream_set_node_drain(pool_name, host, port, drain) == 0) {
-                    rlen = snprintf(resp, AR_IPC_BUF_SIZE, "Node %s:%d drain=%d in pool '@%s'",
-                                    host, port, drain, pool_name);
-                } else {
-                    rlen = snprintf(resp, AR_IPC_BUF_SIZE, "Failed to set drain for %s:%d in pool '@%s'",
-                                    host, port, pool_name);
-                }
+            char tok[4][128];
+            int nt = 0;
+            const char *ap = args;
+            while (nt < 4) {
+                int r = gw_next_token(&ap, tok[nt], sizeof(tok[0]));
+                if (r != 1) break;
+                nt++;
+            }
+            long port = 0, drain = 1;
+            int ok = (nt >= 3) &&
+                     gw_parse_long(tok[2], 1, 65535, &port) == 0 &&
+                     (nt < 4 || gw_parse_long(tok[3], 0, 1, &drain) == 0);
+            if (ok && arws_upstream_set_node_drain(tok[0], tok[1], (int)port,
+                                                   (int)drain) == 0) {
+                rlen = snprintf(resp, AR_IPC_BUF_SIZE,
+                                "Node %s:%ld drain=%ld in pool '@%s'",
+                                tok[1], port, drain, tok[0]);
+            } else if (ok) {
+                rlen = snprintf(resp, AR_IPC_BUF_SIZE,
+                                "Failed to set drain for %s:%ld in pool '@%s'",
+                                tok[1], port, tok[0]);
             } else {
                 rlen = snprintf(resp, AR_IPC_BUF_SIZE, "usage: upstream drain <pool> <host> <port> [drain=1|0]");
             }
@@ -453,62 +622,235 @@ static void handle_arws_query(int fd, const char *q, int len) {
     resp[rlen] = '\0';
 
     ar_ipc_send_frame(fd, IPC_QUERY_RESP, resp, (uint32_t)rlen);
-    free(resp);
+    ar_mem_free(resp);
 }
 
 static void *client_handler_loop(void *arg) {
-    int client_fd = (int)(intptr_t)arg;
-    unsigned char *buf = (unsigned char *)malloc(AR_IPC_BUF_SIZE);
+    ClientCtx *ctx = (ClientCtx *)arg;
+    if (!ctx) return NULL;
+    int client_fd = ctx->fd;
+    int is_unix_auth = ctx->is_unix_auth;
+
+    unsigned char *buf = (unsigned char *)ar_mem_alloc(AR_IPC_BUF_SIZE);
     if (!buf) {
         ar_socket_close(client_fd);
         remove_client_fd(client_fd);
+        ar_mem_free(ctx);
+        atomic_fetch_sub_explicit(&active_client_threads, 1, memory_order_acq_rel);
         return NULL;
     }
 
-    alri_print(CYN "[ARWS]" RST " client_handler_loop started for fd=%d\n", client_fd);
+    /* Bound every blocking read on this control channel. */
+    ar_socket_set_timeouts(client_fd, 60);
 
-    int idle_rounds = 0;
+    alri_print(CYN "[ARWS]" RST " client_handler_loop started for fd=%d (unix_auth=%d)\n",
+               client_fd, is_unix_auth);
 
-    while (gateway_running) {
-        int peek_res = peek_is_ipc_frame(client_fd);
-        if (peek_res < 0) {
-            break; /* Peer disconnected */
-        }
-        if (peek_res == 0) {
-            idle_rounds++;
-            /* If connection has been completely idle without registering a backend for > 60s (6000 * 10ms), close gracefully */
-            int bid = arws_find_backend_id_by_fd(client_fd);
-            if (bid <= 0 && idle_rounds >= 6000) {
-                alri_print(CYN "[ARWS]" RST " client_handler_loop idle timeout for fd=%d\n", client_fd);
-                break;
+    /* Persistent poll set: one wait per frame instead of a peek/spin loop. */
+    ArPoll *poll = ar_poll_create();
+    if (poll && ar_poll_add(poll, client_fd, AR_EVENT_READ, NULL) != 0) {
+        ar_poll_destroy(poll);
+        poll = NULL;
+    }
+
+    int idle_ms = 0;
+
+    while (atomic_load_explicit(&gateway_running, memory_order_acquire)) {
+        if (poll) {
+            ArPollEvent ev;
+            int pr = ar_poll_wait(poll, &ev, 1, 1000);
+            if (pr < 0) break;
+            if (pr == 0) {
+                idle_ms += 1000;
+                /* Idle control channel that never registered a backend: close
+                 * gracefully after 60s. Registered backends are long-lived. */
+                int bid = arws_find_backend_id_by_fd(client_fd);
+                if (bid <= 0 && idle_ms >= 60000) {
+                    alri_print(CYN "[ARWS]" RST " client_handler_loop idle timeout for fd=%d\n", client_fd);
+                    break;
+                }
+                continue;
             }
-            ar_sleep_ms(10);
-            continue;
+            if (ev.events & AR_EVENT_ERROR) break;
         }
-        idle_rounds = 0;
 
         int type;
         uint32_t len = AR_IPC_BUF_SIZE;
         if (ar_ipc_recv_frame(client_fd, &type, buf, &len) < 0) {
             break;
         }
+        idle_ms = 0;
         if (len < AR_IPC_BUF_SIZE) buf[len] = '\0';
         else buf[AR_IPC_BUF_SIZE - 1] = '\0';
 
         switch (type) {
             case IPC_QUERY_RESP:
             case IPC_RESPONSE: {
-                if (query_locks_ensure(client_fd) == 0) {
+                if (client_fd >= 0 && client_fd < GW_QUERY_FD_MAX && query_mutex) {
                     ar_mutex_lock(query_mutex);
-                    query_resp_slots[client_fd].has_response = 1;
-                    query_resp_slots[client_fd].resp_type = type;
-                    query_resp_slots[client_fd].resp_len = (len < AR_IPC_BUF_SIZE) ? len : AR_IPC_BUF_SIZE - 1;
-                    memcpy(query_resp_slots[client_fd].resp_buf, buf, query_resp_slots[client_fd].resp_len);
-                    query_resp_slots[client_fd].resp_buf[query_resp_slots[client_fd].resp_len] = '\0';
+                    if (query_locks_ensure_locked(client_fd) == 0) {
+                        query_resp_slots[client_fd].has_response = 1;
+                        query_resp_slots[client_fd].resp_type = type;
+                        query_resp_slots[client_fd].resp_len = (len < AR_IPC_BUF_SIZE) ? len : AR_IPC_BUF_SIZE - 1;
+                        memcpy(query_resp_slots[client_fd].resp_buf, buf, query_resp_slots[client_fd].resp_len);
+                        query_resp_slots[client_fd].resp_buf[query_resp_slots[client_fd].resp_len] = '\0';
+                    }
                     ar_mutex_unlock(query_mutex);
                 }
                 break;
             }
+#ifdef IPC_REGISTER_MEMFD
+            case IPC_REGISTER_MEMFD: {
+                if (!is_unix_auth) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR,
+                                      "privileged opcode requires authenticated unix peer", 51);
+                    break;
+                }
+                if (len < sizeof(ar_ipc_memfd_manifest_t)) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "invalid memfd manifest", 22);
+                    break;
+                }
+                ar_ipc_memfd_manifest_t *mf = &gw_mf_copy;
+                memcpy(mf, buf, sizeof(*mf));
+                mf->app_name[sizeof(mf->app_name) - 1] = '\0';
+                mf->route_host[sizeof(mf->route_host) - 1] = '\0';
+                mf->route_mode[sizeof(mf->route_mode) - 1] = '\0';
+
+                int mfd = alrios_recv_live_fd(client_fd);
+                if (mfd < 0 || mf->struct_version != AR_IPC_MEMFD_ABI_VERSION ||
+                    mf->struct_size != sizeof(ar_ipc_memfd_manifest_t) ||
+                    mf->slice_count == 0 ||
+                    mf->slice_count > AR_IPC_MEMFD_MAX_SLICES ||
+                    !gw_no_ctrl(mf->route_host) ||
+                    !gw_no_ctrl(mf->route_mode)) {
+                    if (mfd >= 0) ar_socket_close(mfd);
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "memfd abi/slice error", 21);
+                    break;
+                }
+                uint64_t actual_sz = 0;
+                if (ar_memfd_verify_immutable(mfd, &actual_sz) != 0 ||
+                    actual_sz != mf->total_memfd_size) {
+                    ar_socket_close(mfd);
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "memfd verify failed", 19);
+                    break;
+                }
+                int valid_all = 1;
+                for (uint32_t s = 0; s < mf->slice_count; s++) {
+                    mf->slices[s].route_path[sizeof(mf->slices[s].route_path) - 1] = '\0';
+                    mf->slices[s].content_type[sizeof(mf->slices[s].content_type) - 1] = '\0';
+                    const ar_ipc_memfd_slice_t *sl = &mf->slices[s];
+                    if (sl->size == 0 ||
+                        sl->offset > actual_sz || sl->size > actual_sz - sl->offset ||
+                        !gw_path_safe(sl->route_path) ||
+                        !gw_no_ctrl(sl->content_type)) {
+                        valid_all = 0;
+                        break;
+                    }
+                }
+                if (!valid_all) {
+                    ar_socket_close(mfd);
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "memfd bounds/path error", 23);
+                    break;
+                }
+                /* Single refcounted owner for the whole manifest. Each installed
+                 * route slice acquires its own reference; the registration
+                 * reference is released after the loop so rollback closes the fd
+                 * exactly once (when the last route reference is dropped). */
+                ArwsMemfdRef *ref = arws_memfd_ref_create(mfd);
+                if (!ref) {
+                    ar_socket_close(mfd);
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "memfd oom", 9);
+                    break;
+                }
+                uint32_t added = 0;
+                int add_ok = 1;
+                static const char *const k_methods[2] = { "GET", "HEAD" };
+                for (uint32_t s = 0; s < mf->slice_count && add_ok; s++) {
+                    const ar_ipc_memfd_slice_t *sl = &mf->slices[s];
+                    for (int mi = 0; mi < 2; mi++) {
+                        if (arws_add_memfd_route_ref(ref, sl->route_path, k_methods[mi],
+                                                     mf->route_host, mf->route_mode,
+                                                     sl->offset, sl->size, sl->crc32,
+                                                     sl->cache_policy,
+                                                     sl->is_notfound_fallback,
+                                                     sl->content_type) != 0) {
+                            add_ok = 0;
+                            break;
+                        }
+                        added++;
+                    }
+                }
+                if (!add_ok) {
+                    /* Atomic rollback: undo every route this registration added
+                     * (two method entries per slice, in insertion order). */
+                    for (uint32_t a = 0; a < added; a++) {
+                        uint32_t s = a / 2;
+                        const char *m = (a % 2) ? "HEAD" : "GET";
+                        arws_remove_route(mf->slices[s].route_path, m,
+                                          mf->route_host);
+                    }
+                }
+                arws_memfd_ref_release(ref);
+                if (!add_ok) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "memfd route add failed", 22);
+                    break;
+                }
+                ar_ipc_send_frame(client_fd, IPC_ACK, "OK", 2);
+                break;
+            }
+            case IPC_REGISTER_UNIX: {
+                if (!is_unix_auth) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR,
+                                      "privileged opcode requires authenticated unix peer", 51);
+                    break;
+                }
+                if (len < sizeof(ar_ipc_unix_upstream_reg_t)) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "invalid unix reg", 16);
+                    break;
+                }
+                ar_ipc_unix_upstream_reg_t ur_copy;
+                memcpy(&ur_copy, buf, sizeof(ur_copy));
+                ur_copy.app_name[sizeof(ur_copy.app_name) - 1] = '\0';
+                ur_copy.route_prefix[sizeof(ur_copy.route_prefix) - 1] = '\0';
+                ur_copy.route_host[sizeof(ur_copy.route_host) - 1] = '\0';
+                ur_copy.route_mode[sizeof(ur_copy.route_mode) - 1] = '\0';
+                ur_copy.methods[sizeof(ur_copy.methods) - 1] = '\0';
+                ur_copy.unix_sock_path[sizeof(ur_copy.unix_sock_path) - 1] = '\0';
+
+                if (ur_copy.struct_version != 1U ||
+                    ur_copy.struct_size != sizeof(ar_ipc_unix_upstream_reg_t) ||
+                    !gw_prefix_safe(ur_copy.route_prefix) ||
+                    !gw_no_ctrl(ur_copy.route_host) ||
+                    !gw_no_ctrl(ur_copy.route_mode) ||
+                    strncmp(ur_copy.unix_sock_path, "/run/alrios/", 12) != 0 ||
+                    strlen(ur_copy.unix_sock_path) >= sizeof(ur_copy.unix_sock_path) - 1 ||
+                    strstr(ur_copy.unix_sock_path, "..") != NULL ||
+                    strchr(ur_copy.unix_sock_path, '\\') != NULL ||
+                    !gw_no_ctrl(ur_copy.unix_sock_path)) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "unix reg abi/path error", 23);
+                    break;
+                }
+                char target[256];
+                snprintf(target, sizeof(target), "unix://%s", ur_copy.unix_sock_path);
+                if (ur_copy.methods[0] == '\0' || strcmp(ur_copy.methods, "*") == 0) {
+                    arws_add_stream_route(ur_copy.route_prefix, "*",
+                                          ur_copy.route_host, ur_copy.route_mode, target);
+                } else {
+                    char *sp = NULL;
+                    char *tok = strtok_r(ur_copy.methods, ",", &sp);
+                    while (tok) {
+                        while (*tok == ' ') tok++;
+                        if (*tok != '\0') {
+                            arws_add_stream_route(ur_copy.route_prefix, tok,
+                                                  ur_copy.route_host, ur_copy.route_mode, target);
+                        }
+                        tok = strtok_r(NULL, ",", &sp);
+                    }
+                }
+                ar_ipc_send_frame(client_fd, IPC_ACK, "OK", 2);
+                break;
+            }
+#endif
             case IPC_REGISTER: {
                 char name[64] = {0};
                 char prefix[256] = {0};
@@ -531,6 +873,13 @@ static void *client_handler_loop(void *arg) {
 
                 alri_print(CYN "[ARWS]" RST " IPC_REGISTER parsed: name='%s' prefix='%s' method='%s' host='%s' mode='%s' proxy='%s'\n",
                            name, prefix, method, host, mode, proxy_url);
+
+                if (!gw_prefix_safe(prefix) || !gw_no_ctrl(name) ||
+                    !gw_no_ctrl(method) || !gw_no_ctrl(host) ||
+                    !gw_no_ctrl(mode) || !gw_no_ctrl(proxy_url)) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "register invalid field", 23);
+                    break;
+                }
 
                 named_add(client_fd, name);
 
@@ -564,18 +913,35 @@ static void *client_handler_loop(void *arg) {
                    rl=0 ou ausente -> nenhuma regra (default alto do arws). */
                 const char *p_rl = strstr((const char *)buf, "rl=");
                 if (p_rl) {
-                    int rl_max = 0, rl_win = 0;
-                    if (sscanf(p_rl + 3, "%d,%d", &rl_max, &rl_win) >= 1 && rl_max > 0) {
-                        if (rl_win <= 0) rl_win = 60;
+                    long rl_max = 0, rl_win = 0;
+                    const char *rv = p_rl + 3;
+                    char *rend = NULL;
+                    errno = 0;
+                    rl_max = strtol(rv, &rend, 10);
+                    if (rend != rv && errno != ERANGE) {
+                        if (*rend == ',') {
+                            const char *wv = rend + 1;
+                            char *wend = NULL;
+                            errno = 0;
+                            long tmp = strtol(wv, &wend, 10);
+                            if (wend != wv && errno != ERANGE) rl_win = tmp;
+                        }
+                    } else {
+                        rl_max = 0;
+                    }
+                    if (rl_max > 0 && rl_max <= INT_MAX) {
+                        if (rl_win <= 0 || rl_win > INT_MAX) rl_win = 60;
+                        int rl_max_i = (int)rl_max;
+                        int rl_win_i = (int)rl_win;
                         char rl_path[128];
                         if (prefix[0] && prefix[0] == '/' && strcmp(prefix, "/") != 0) {
                             snprintf(rl_path, sizeof(rl_path), "%s", prefix);
                         } else {
                             snprintf(rl_path, sizeof(rl_path), "/");
                         }
-                        arws_ratelimit_set_rule(host[0] ? host : "*", rl_path, rl_max, rl_win);
+                        arws_ratelimit_set_rule(host[0] ? host : "*", rl_path, rl_max_i, rl_win_i);
                         alri_print(CYN "[ARWS]" RST " RateLimit via route: host='%s' path='%s' max=%d window=%ds\n",
-                                   host[0] ? host : "*", rl_path, rl_max, rl_win);
+                                   host[0] ? host : "*", rl_path, rl_max_i, rl_win_i);
                     }
                 }
 
@@ -678,21 +1044,28 @@ static void *client_handler_loop(void *arg) {
                 break;
             }
             case IPC_UNREGISTER: {
-                char prefix[256] = {0};
-                char method[16] = "*";
-                char host[256] = "*";
+                char t0[256] = {0};
+                char t1[16] = {0};
+                char t2[256] = {0};
 
                 alri_print(CYN "[ARWS]" RST " IPC_UNREGISTER raw='%s' len=%u\n",
                            (const char*)buf, len);
 
-                int backend_id = 0;
-                if (sscanf((const char *)buf, "%d", &backend_id) == 1 && backend_id > 0) {
-                    arws_remove_routes_by_backend(backend_id);
-                    arws_unregister_backend(backend_id);
-                    alri_print(CYN "[ARWS]" RST " Unregistered backend id=%d and associated routes\n", backend_id);
-                } else if (sscanf((const char *)buf, "%255s %15s %255s", prefix, method, host) >= 1) {
-                    arws_remove_route(prefix, method[0] ? method : "*", host[0] ? host : "*");
-                    alri_print(CYN "[ARWS]" RST " Unregistered route: %s %s host='%s'\n", method, prefix, host);
+                const char *up = (const char *)buf;
+                int got = gw_next_token(&up, t0, sizeof(t0));
+                long backend_id = 0;
+                if (got == 1 && gw_parse_long(t0, 1, INT_MAX, &backend_id) == 0) {
+                    arws_remove_routes_by_backend((int)backend_id);
+                    arws_unregister_backend((int)backend_id);
+                    alri_print(CYN "[ARWS]" RST " Unregistered backend id=%ld and associated routes\n", backend_id);
+                } else if (got == 1 && gw_prefix_safe(t0)) {
+                    if (gw_next_token(&up, t1, sizeof(t1)) != 1) t1[0] = '\0';
+                    if (gw_next_token(&up, t2, sizeof(t2)) != 1) t2[0] = '\0';
+                    if (gw_no_ctrl(t1) && gw_no_ctrl(t2)) {
+                        arws_remove_route(t0, t1[0] ? t1 : "*", t2[0] ? t2 : "*");
+                        alri_print(CYN "[ARWS]" RST " Unregistered route: %s %s host='%s'\n",
+                                   t1, t0, t2);
+                    }
                 }
 
                 char ack[64] = "ACK UNREGISTER";
@@ -700,6 +1073,11 @@ static void *client_handler_loop(void *arg) {
                 break;
             }
             case IPC_RELOAD: {
+                if (!is_unix_auth) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR,
+                                      "privileged opcode requires authenticated unix peer", 51);
+                    break;
+                }
                 alri_print(CYN "[ARWS]" RST " IPC_RELOAD requested\n");
                 const char *path = arws_config_get_path();
                 if (path && path[0]) {
@@ -717,6 +1095,11 @@ static void *client_handler_loop(void *arg) {
                 break;
             }
             case IPC_CACHE_CLEAR: {
+                if (!is_unix_auth) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR,
+                                      "privileged opcode requires authenticated unix peer", 51);
+                    break;
+                }
                 alri_print(CYN "[ARWS]" RST " IPC_CACHE_CLEAR requested\n");
                 arws_cache_clear();
                 char ack[64] = "ACK CACHE CLEAR";
@@ -765,8 +1148,8 @@ static void *client_handler_loop(void *arg) {
                         ar_ipc_send_raw(client_fd, (const unsigned char *)qdata, qlen);
                     }
 
-                    unsigned char raw_resp[AR_IPC_BUF_SIZE];
-                    int rlen = ar_ipc_recv_raw(client_fd, raw_resp, sizeof(raw_resp));
+                    unsigned char *raw_resp = gw_raw_resp;
+                    int rlen = ar_ipc_recv_raw(client_fd, raw_resp, AR_IPC_BUF_SIZE);
                     if (rlen > 0) {
                         ar_ipc_send_frame(client_fd, IPC_QUERY_RESP, raw_resp, rlen);
                     } else {
@@ -788,10 +1171,13 @@ static void *client_handler_loop(void *arg) {
                 if (query_len > 0 && *query_data == '\n') { query_data++; query_len--; }
                 if (query_len < 0) query_len = 0;
 
-                query_lock_fd(target_fd);
+                if (query_lock_fd(target_fd) != 0) {
+                    ar_ipc_send_frame(client_fd, IPC_ERROR, "target lock failed", 19);
+                    break;
+                }
                 int sent_ok = (ar_ipc_send_frame(target_fd, IPC_QUERY, query_data, query_len) >= 0);
 
-                unsigned char resp_buf[AR_IPC_BUF_SIZE];
+                unsigned char *resp_buf = gw_resp_buf;
                 uint32_t resp_len = 0;
                 int resp_type = 0;
 
@@ -842,8 +1228,37 @@ static void *client_handler_loop(void *arg) {
     }
     ar_mutex_unlock(admin_mutex);
 
-    free(buf);
+    if (poll) ar_poll_destroy(poll);
+    ar_mem_free(buf);
+    ar_mem_free(ctx);
+    atomic_fetch_sub_explicit(&active_client_threads, 1, memory_order_acq_rel);
     return NULL;
+}
+
+/* Allocate the per-connection context and hand it to a detached worker. The
+ * worker owns both the context and the fd once this returns 0. */
+static int spawn_client_thread(int client_fd, int is_unix_auth,
+                               uint32_t peer_uid, uint32_t peer_pid) {
+    ClientCtx *ctx = (ClientCtx *)ar_mem_alloc(sizeof(*ctx));
+    if (!ctx) return -1;
+    ctx->fd = client_fd;
+    ctx->is_unix_auth = is_unix_auth;
+    ctx->peer_uid = peer_uid;
+    ctx->peer_pid = peer_pid;
+
+    if (ar_socket_set_timeouts(client_fd, 60) != 0) {
+        /* Timeouts are defence-in-depth; keep going if the HAL declines. */
+    }
+
+    atomic_fetch_add_explicit(&active_client_threads, 1, memory_order_acq_rel);
+    void *th = ar_thread_create(client_handler_loop, ctx);
+    if (!th) {
+        atomic_fetch_sub_explicit(&active_client_threads, 1, memory_order_acq_rel);
+        ar_mem_free(ctx);
+        return -1;
+    }
+    ar_thread_detach(th);
+    return 0;
 }
 
 static void *accept_loop(void *arg) {
@@ -864,8 +1279,10 @@ static void *accept_loop(void *arg) {
             continue;
         }
 
-        void *th = ar_thread_create(client_handler_loop, (void*)(intptr_t)client_fd);
-        if (th) ar_thread_detach(th);
+        if (spawn_client_thread(client_fd, 0, 0, 0) != 0) {
+            remove_client_fd(client_fd);
+            ar_socket_close(client_fd);
+        }
     }
     return NULL;
 }
@@ -888,6 +1305,29 @@ int arws_init(void) {
     return 0;
 }
 
+static void *unix_accept_loop(void *arg) {
+    (void)arg;
+    while (gateway_running && unix_server_fd >= 0) {
+        uint32_t uid = 0;
+        uint32_t pid = 0;
+        int cfd = ar_ipc_unix_accept_authenticated(unix_server_fd, "arws", &g_unix_acl, &uid, &pid);
+        if (cfd < 0) {
+            if (!gateway_running) break;
+            ar_sleep_ms(10);
+            continue;
+        }
+        if (!add_client_fd(cfd)) {
+            ar_socket_close(cfd);
+            continue;
+        }
+        if (spawn_client_thread(cfd, 1, uid, pid) != 0) {
+            remove_client_fd(cfd);
+            ar_socket_close(cfd);
+        }
+    }
+    return NULL;
+}
+
 int arws_start(int port, int mode) {
     if (gateway_running) return 0;
     gateway_running = 1;
@@ -908,6 +1348,15 @@ int arws_start(int port, int mode) {
 
     alri_print_force(CYN "[ARWS]" RST " Admin server at 127.0.0.1:%d\n",
                      ARWS_ADMIN_PORT);
+
+    ar_ipc_acl_init(&g_unix_acl);
+    static const char *const k_arws_svcs[1] = { "arws" };
+    ar_ipc_acl_register_app(&g_unix_acl, 0U, "root", k_arws_svcs, 1);
+
+    unix_server_fd = ar_ipc_unix_server_start("/run/alrios/arws-control.sock");
+    if (unix_server_fd >= 0) {
+        unix_accept_thread = ar_thread_create(unix_accept_loop, NULL);
+    }
 
     accept_thread = ar_thread_create(accept_loop, NULL);
 
@@ -939,6 +1388,16 @@ void arws_stop(void) {
     server_stop();
     arws_config_watchdog_stop();
 
+    if (unix_server_fd >= 0) {
+        int ufd = unix_server_fd;
+        unix_server_fd = -1;
+        ar_socket_close(ufd);
+    }
+    if (unix_accept_thread) {
+        ar_thread_join(unix_accept_thread);
+        unix_accept_thread = NULL;
+    }
+
     if (admin_server_fd >= 0) {
         int sfd = admin_server_fd;
         admin_server_fd = -1;
@@ -962,13 +1421,32 @@ void arws_stop(void) {
 
     arws_close_all_backends();
 
+    /* Drain detached client workers before releasing shared state. They poll
+     * gateway_running once per second, so a healthy shutdown converges fast. */
+    int drained = 0;
+    for (int spins = 0; spins < 500; spins++) {
+        if (atomic_load_explicit(&active_client_threads, memory_order_acquire) == 0) {
+            drained = 1;
+            break;
+        }
+        ar_sleep_ms(10);
+    }
+    if (!drained) {
+        /* Never free memory a live worker may still touch: leak-on-shutdown is
+         * the safe failure mode here. */
+        alri_print_force(RED "[ARWS]" RST " client threads still active; skipping teardown free\n");
+        return;
+    }
+
+    arws_route_cleanup();
+
     if (query_locks) {
-        free(query_locks);
+        ar_mem_free(query_locks);
         query_locks = NULL;
         query_locks_max = 0;
     }
     if (query_resp_slots) {
-        free(query_resp_slots);
+        ar_mem_free(query_resp_slots);
         query_resp_slots = NULL;
         query_resp_slots_max = 0;
     }

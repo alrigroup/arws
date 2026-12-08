@@ -20,4 +20,8 @@ int arws_stream_proxy_forward(ClientConnection *conn, HttpRequest *req,
 int arws_build_http_request(ClientConnection *conn, HttpRequest *req,
                             unsigned char *buf, int bufsize);
 
+/* Release thread-local upstream pool sockets and poll set. Must be called from
+ * the worker thread that used the stream proxy, before it exits. */
+void arws_stream_proxy_thread_cleanup(void);
+
 #endif
