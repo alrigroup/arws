@@ -129,14 +129,26 @@ static int connect_upstream(int is_unix, const char *host_or_path, int port) {
     return fd;
 }
 
+static int poll_read_single(int fd, int timeout_ms);
+
 static int pool_acquire_conn(int is_unix, const char *host_or_path, int port) {
+    if (!is_unix) {
+        return connect_upstream(is_unix, host_or_path, port);
+    }
     char key[280];
     make_pool_key(is_unix, host_or_path, port, key, sizeof(key));
 
     for (int i = 0; i < tl_upstreams.target_count; i++) {
         ArwsUpstreamTargetPool *tp = &tl_upstreams.targets[i];
-        if (strcmp(tp->key, key) == 0 && tp->count > 0) {
-            return tp->fds[--tp->count];
+        if (strcmp(tp->key, key) == 0) {
+            while (tp->count > 0) {
+                int fd = tp->fds[--tp->count];
+                if (poll_read_single(fd, 0) == 0) {
+                    return fd;
+                }
+                ar_socket_close(fd);
+            }
+            break;
         }
     }
     return connect_upstream(is_unix, host_or_path, port);
@@ -144,6 +156,10 @@ static int pool_acquire_conn(int is_unix, const char *host_or_path, int port) {
 
 static void pool_release_conn(int is_unix, const char *host_or_path, int port, int fd) {
     if (fd < 0) return;
+    if (!is_unix) {
+        ar_socket_close(fd);
+        return;
+    }
     char key[280];
     make_pool_key(is_unix, host_or_path, port, key, sizeof(key));
 
