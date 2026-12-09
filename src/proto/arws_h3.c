@@ -23,6 +23,10 @@
  *   - No strcpy/strcat/sprintf/atoi/select/FD_SET.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "arws_proto.h"
 #include "aros_hal.h"
 
@@ -65,11 +69,20 @@
 #define ARWS_H3_MAX_REQ_BODY           (16U * 1024U * 1024U)
 #define ARWS_H3_MAX_RESP_BODY          (64U * 1024U * 1024U)
 #define ARWS_H3_MAX_WRITE_ITERS        256U
-#define ARWS_H3_MAX_UDP_DATAGRAM       65536U
 #define ARWS_H3_SCID_LEN               16U
 #define ARWS_H3_HEADER_VALUE_MAX       4096U
 #define ARWS_H3_TOKEN_ADDR_MAX         256U
 #define ARWS_H3_TOKEN_EPOCH_NS         ARWS_H3_TOKEN_LIFETIME_NS
+#define ARWS_H3_TOKEN_ODCID_MAX        20U
+#define ARWS_H3_TOKEN_OFF_ODCIDLEN     8U
+#define ARWS_H3_TOKEN_OFF_ODCID        9U
+#define ARWS_H3_TOKEN_OFF_MAC          (ARWS_H3_TOKEN_OFF_ODCID + ARWS_H3_TOKEN_ODCID_MAX)
+#define ARWS_H3_TOKEN_MSG_MAX          (ARWS_H3_TOKEN_ADDR_MAX + 8U + 1U + \
+                                        ARWS_H3_TOKEN_ODCID_MAX + 1U + \
+                                        ARWS_H3_TOKEN_ODCID_MAX)
+#define ARWS_H3_RECV_BATCH             8U
+#define ARWS_H3_RECV_BUF               2048U
+#define ARWS_H3_SEND_BATCH             8U
 
 /* HTTP/3 application error codes (RFC 9114 section 8.1). */
 #define ARWS_H3_NO_ERROR               0x0100U
@@ -339,31 +352,62 @@ static int token_epoch_key(uint64_t epoch, uint8_t out[32])
 }
 
 static int token_mac(const uint8_t key[32], const void *addr, size_t addr_len,
-                     uint64_t epoch, uint8_t out[32])
+                     uint64_t epoch, const void *odcid, size_t odcid_len,
+                     const void *retry_scid, size_t retry_scid_len,
+                     uint8_t out[32])
 {
-    uint8_t msg[ARWS_H3_TOKEN_ADDR_MAX + 8U];
+    uint8_t msg[ARWS_H3_TOKEN_MSG_MAX];
+    size_t off = 0;
 
-    if (addr_len > ARWS_H3_TOKEN_ADDR_MAX) {
+    if (addr_len > ARWS_H3_TOKEN_ADDR_MAX ||
+        odcid_len > ARWS_H3_TOKEN_ODCID_MAX ||
+        retry_scid_len > ARWS_H3_TOKEN_ODCID_MAX) {
+        return -1;
+    }
+    if (addr_len != 0 && addr == NULL) {
         return -1;
     }
 
-    if (addr_len != 0 && addr != NULL) {
-        memcpy(msg, addr, addr_len);
+    if (addr_len != 0) {
+        memcpy(msg + off, addr, addr_len);
     }
-    store_le64(msg + addr_len, epoch);
+    off += addr_len;
 
-    return hmac_sha256(key, 32U, msg, addr_len + 8U, out);
+    store_le64(msg + off, epoch);
+    off += 8U;
+
+    msg[off++] = (uint8_t)odcid_len;
+    memset(msg + off, 0, ARWS_H3_TOKEN_ODCID_MAX);
+    if (odcid_len != 0 && odcid != NULL) {
+        memcpy(msg + off, odcid, odcid_len);
+    }
+    off += ARWS_H3_TOKEN_ODCID_MAX;
+
+    msg[off++] = (uint8_t)retry_scid_len;
+    memset(msg + off, 0, ARWS_H3_TOKEN_ODCID_MAX);
+    if (retry_scid_len != 0 && retry_scid != NULL) {
+        memcpy(msg + off, retry_scid, retry_scid_len);
+    }
+    off += ARWS_H3_TOKEN_ODCID_MAX;
+
+    return hmac_sha256(key, 32U, msg, off, out);
 }
 
 int arws_h3_token_issue(uint8_t out[ARWS_H3_TOKEN_LEN], const void *addr,
-                        size_t addr_len, uint64_t now_ns)
+                        size_t addr_len, const void *odcid, size_t odcid_len,
+                        const void *retry_scid, size_t retry_scid_len,
+                        uint64_t now_ns)
 {
     uint8_t key[32];
     uint8_t mac[32];
     uint64_t epoch;
 
     if (out == NULL || addr == NULL || addr_len == 0 ||
-        addr_len > ARWS_H3_TOKEN_ADDR_MAX) {
+        addr_len > ARWS_H3_TOKEN_ADDR_MAX ||
+        odcid == NULL || odcid_len == 0 ||
+        odcid_len > ARWS_H3_TOKEN_ODCID_MAX ||
+        retry_scid == NULL || retry_scid_len == 0 ||
+        retry_scid_len > ARWS_H3_TOKEN_ODCID_MAX) {
         return -1;
     }
 
@@ -376,12 +420,16 @@ int arws_h3_token_issue(uint8_t out[ARWS_H3_TOKEN_LEN], const void *addr,
     if (token_epoch_key(epoch, key) != 0) {
         return -1;
     }
-    if (token_mac(key, addr, addr_len, epoch, mac) != 0) {
+    if (token_mac(key, addr, addr_len, epoch, odcid, odcid_len,
+                  retry_scid, retry_scid_len, mac) != 0) {
         return -1;
     }
 
+    memset(out, 0, ARWS_H3_TOKEN_LEN);
     store_le64(out, epoch);
-    memcpy(out + 8U, mac, ARWS_H3_TOKEN_LEN - 8U);
+    out[ARWS_H3_TOKEN_OFF_ODCIDLEN] = (uint8_t)odcid_len;
+    memcpy(out + ARWS_H3_TOKEN_OFF_ODCID, odcid, odcid_len);
+    memcpy(out + ARWS_H3_TOKEN_OFF_MAC, mac, sizeof(mac));
 
     OPENSSL_cleanse(key, sizeof(key));
     OPENSSL_cleanse(mac, sizeof(mac));
@@ -390,16 +438,24 @@ int arws_h3_token_issue(uint8_t out[ARWS_H3_TOKEN_LEN], const void *addr,
 }
 
 int arws_h3_token_verify(const uint8_t token[ARWS_H3_TOKEN_LEN],
-                         const void *addr, size_t addr_len, uint64_t now_ns)
+                         const void *addr, size_t addr_len,
+                         const void *retry_scid, size_t retry_scid_len,
+                         uint8_t *out_odcid, size_t *out_odcid_len,
+                         uint64_t now_ns)
 {
     uint8_t key[32];
     uint8_t mac[32];
+    uint8_t odcid[ARWS_H3_TOKEN_ODCID_MAX];
     uint64_t epoch;
     uint64_t current;
+    size_t odcid_len;
     int rv = -1;
 
     if (token == NULL || addr == NULL || addr_len == 0 ||
-        addr_len > ARWS_H3_TOKEN_ADDR_MAX) {
+        addr_len > ARWS_H3_TOKEN_ADDR_MAX ||
+        retry_scid == NULL || retry_scid_len == 0 ||
+        retry_scid_len > ARWS_H3_TOKEN_ODCID_MAX ||
+        out_odcid == NULL || out_odcid_len == NULL) {
         return -1;
     }
 
@@ -416,20 +472,30 @@ int arws_h3_token_verify(const uint8_t token[ARWS_H3_TOKEN_LEN],
         return -1;
     }
 
+    odcid_len = token[ARWS_H3_TOKEN_OFF_ODCIDLEN];
+    if (odcid_len == 0 || odcid_len > ARWS_H3_TOKEN_ODCID_MAX) {
+        return -1;
+    }
+    memcpy(odcid, token + ARWS_H3_TOKEN_OFF_ODCID, odcid_len);
+
     if (token_epoch_key(epoch, key) != 0) {
         return -1;
     }
-    if (token_mac(key, addr, addr_len, epoch, mac) != 0) {
+    if (token_mac(key, addr, addr_len, epoch, odcid, odcid_len,
+                  retry_scid, retry_scid_len, mac) != 0) {
         goto out;
     }
 
-    if (ct_equal(token + 8U, mac, ARWS_H3_TOKEN_LEN - 8U)) {
+    if (ct_equal(token + ARWS_H3_TOKEN_OFF_MAC, mac, sizeof(mac))) {
+        memcpy(out_odcid, odcid, odcid_len);
+        *out_odcid_len = odcid_len;
         rv = 0;
     }
 
 out:
     OPENSSL_cleanse(key, sizeof(key));
     OPENSSL_cleanse(mac, sizeof(mac));
+    OPENSSL_cleanse(odcid, sizeof(odcid));
     return rv;
 }
 
@@ -1576,6 +1642,8 @@ static void conn_free(ArwsH3Conn *c)
 
 static ArwsH3Conn *conn_new(ArwsH3Server *s, const struct sockaddr *sa,
                             socklen_t salen, const ngtcp2_pkt_hd *hd,
+                            const ngtcp2_cid *odcid,
+                            const ngtcp2_cid *retry_scid,
                             uint64_t now_ns)
 {
     ArwsH3Conn *c;
@@ -1634,8 +1702,16 @@ static ArwsH3Conn *conn_new(ArwsH3Server *s, const struct sockaddr *sa,
     params.max_udp_payload_size = 1452U;
     params.active_connection_id_limit = 4U;
     params.max_ack_delay = NGTCP2_DEFAULT_MAX_ACK_DELAY;
-    params.original_dcid = hd->dcid;
+    if (odcid != NULL && odcid->datalen != 0U) {
+        params.original_dcid = *odcid;
+    } else {
+        params.original_dcid = hd->dcid;
+    }
     params.original_dcid_present = 1;
+    if (retry_scid != NULL && retry_scid->datalen != 0U) {
+        params.retry_scid = *retry_scid;
+        params.retry_scid_present = 1;
+    }
     params.disable_active_migration = 1;
     params.stateless_reset_token_present = 1;
     if (ngtcp2_crypto_generate_stateless_reset_token(
@@ -1769,7 +1845,6 @@ static int conn_write_close(ArwsH3Conn *c, uint64_t now_ns, int liberr)
     uint8_t buf[ARWS_H3_MAX_UDP_PAYLOAD];
     ngtcp2_ccerr ccerr;
     ngtcp2_ssize nwrite;
-    ssize_t nsent;
 
     ngtcp2_ccerr_default(&ccerr);
     if (liberr != 0) {
@@ -1789,10 +1864,22 @@ static int conn_write_close(ArwsH3Conn *c, uint64_t now_ns, int liberr)
         return -1;
     }
 
-    nsent = sendto(c->srv->fd, buf, (size_t)nwrite, 0,
-                   (const struct sockaddr *)&c->remote, c->remote_len);
-    if (nsent > 0) {
-        c->bytes_sent += (uint64_t)nsent;
+    {
+        struct iovec iov;
+        struct mmsghdr msg;
+        int sent;
+
+        memset(&msg, 0, sizeof(msg));
+        iov.iov_base = buf;
+        iov.iov_len = (size_t)nwrite;
+        msg.msg_hdr.msg_name = &c->remote;
+        msg.msg_hdr.msg_namelen = c->remote_len;
+        msg.msg_hdr.msg_iov = &iov;
+        msg.msg_hdr.msg_iovlen = 1;
+        sent = sendmmsg(c->srv->fd, &msg, 1, 0);
+        if (sent > 0) {
+            c->bytes_sent += (uint64_t)nwrite;
+        }
     }
 
     c->closing = 1;
@@ -1805,120 +1892,166 @@ static int conn_write_close(ArwsH3Conn *c, uint64_t now_ns, int liberr)
 
 static int conn_flush(ArwsH3Conn *c, uint64_t now_ns, uint64_t *bytes_sent)
 {
-    unsigned int iter;
+    unsigned int packets = 0;
     int made_progress = 0;
 
     if (c->dead || c->closing) {
         return 0;
     }
 
-    for (iter = 0; iter < ARWS_H3_MAX_WRITE_ITERS; iter++) {
-        int64_t stream_id = -1;
-        int fin = 0;
-        nghttp3_vec h3vec[8];
-        nghttp3_ssize h3veccnt = 0;
-        ngtcp2_vec vec[8];
-        size_t veccnt = 0;
-        size_t i;
-        int have_data = 0;
-        uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
-        ngtcp2_ssize pdatalen = 0;
-        ngtcp2_ssize nwrite;
-        ssize_t nsent;
-        uint8_t buf[ARWS_H3_MAX_UDP_PAYLOAD];
+    while (packets < ARWS_H3_MAX_WRITE_ITERS) {
+        struct mmsghdr msgs[ARWS_H3_SEND_BATCH];
+        struct iovec iov[ARWS_H3_SEND_BATCH];
+        uint8_t bufs[ARWS_H3_SEND_BATCH][ARWS_H3_MAX_UDP_PAYLOAD];
+        unsigned int nbatch = 0;
+        unsigned int i;
+        int batch_done = 0;
 
-        if (c->h3 != NULL && c->h3_bound) {
-            h3veccnt = nghttp3_conn_writev_stream(c->h3, &stream_id, &fin,
-                                                  h3vec, 8U);
-            if (h3veccnt < 0) {
-                h3_debug_log("nghttp3_conn_writev_stream: %s",
-                             nghttp3_strerror((int)h3veccnt));
+        memset(msgs, 0, sizeof(msgs));
+
+        while (nbatch < ARWS_H3_SEND_BATCH) {
+            int64_t stream_id = -1;
+            int fin = 0;
+            nghttp3_vec h3vec[8];
+            nghttp3_ssize h3veccnt = 0;
+            ngtcp2_vec vec[8];
+            size_t veccnt = 0;
+            size_t k;
+            int have_data = 0;
+            uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
+            ngtcp2_ssize pdatalen = 0;
+            ngtcp2_ssize nwrite;
+
+            if (c->h3 != NULL && c->h3_bound) {
+                h3veccnt = nghttp3_conn_writev_stream(c->h3, &stream_id, &fin,
+                                                      h3vec, 8U);
+                if (h3veccnt < 0) {
+                    h3_debug_log("nghttp3_conn_writev_stream: %s",
+                                 nghttp3_strerror((int)h3veccnt));
+                    return -1;
+                }
+                if (h3veccnt > 0) {
+                    have_data = 1;
+                    for (k = 0; k < (size_t)h3veccnt && k < 8U; k++) {
+                        vec[k].base = h3vec[k].base;
+                        vec[k].len = h3vec[k].len;
+                    }
+                    veccnt = k;
+                } else if (stream_id != -1 && fin != 0) {
+                    /* Zero length final chunk. */
+                    have_data = 1;
+                }
+            }
+
+            if (fin != 0) {
+                flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+            }
+
+            nwrite = ngtcp2_conn_writev_stream(
+                c->conn, NULL, NULL, bufs[nbatch], sizeof(bufs[nbatch]),
+                &pdatalen, flags, have_data ? stream_id : -1,
+                have_data ? vec : NULL, veccnt, now_ns);
+
+            if (nwrite < 0) {
+                if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED ||
+                    nwrite == NGTCP2_ERR_STREAM_NOT_FOUND) {
+                    if (have_data) {
+                        nghttp3_conn_block_stream(c->h3, stream_id);
+                    }
+                    break;
+                }
+                if (nwrite == NGTCP2_ERR_STREAM_SHUT_WR) {
+                    if (have_data) {
+                        nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
+                    }
+                    break;
+                }
+                h3_debug_log("ngtcp2_conn_writev_stream: %s",
+                             ngtcp2_strerror((int)nwrite));
                 return -1;
             }
-            if (h3veccnt > 0) {
-                have_data = 1;
-                for (i = 0; i < (size_t)h3veccnt && i < 8U; i++) {
-                    vec[i].base = h3vec[i].base;
-                    vec[i].len = h3vec[i].len;
-                }
-                veccnt = i;
-            } else if (stream_id != -1 && fin != 0) {
-                /* Zero length final chunk. */
-                have_data = 1;
+
+            if (nwrite == 0) {
+                batch_done = 1;
+                break;
             }
-        }
 
-        if (fin != 0) {
-            flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
-        }
-
-        nwrite = ngtcp2_conn_writev_stream(
-            c->conn, NULL, NULL, buf, sizeof(buf), &pdatalen, flags,
-            have_data ? stream_id : -1, have_data ? vec : NULL, veccnt,
-            now_ns);
-
-        if (nwrite < 0) {
-            if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED ||
-                nwrite == NGTCP2_ERR_STREAM_NOT_FOUND) {
-                if (have_data) {
-                    nghttp3_conn_block_stream(c->h3, stream_id);
+            if (!arws_h3_amplification_allowed(
+                    c->bytes_received, c->bytes_sent + (uint64_t)nwrite)) {
+                /* The packet was generated and is now owned by ngtcp2.
+                 * Commit the stream offset; loss detection retransmits it
+                 * once the client sends more bytes. */
+                if (have_data && pdatalen >= 0) {
+                    if (nghttp3_conn_add_write_offset(c->h3, stream_id,
+                                                      (size_t)pdatalen) != 0) {
+                        h3_debug_log("nghttp3_conn_add_write_offset failed");
+                        return -1;
+                    }
                 }
-                continue;
-            }
-            if (nwrite == NGTCP2_ERR_STREAM_SHUT_WR) {
-                if (have_data) {
-                    nghttp3_conn_shutdown_stream_write(c->h3, stream_id);
-                }
-                continue;
-            }
-            h3_debug_log("ngtcp2_conn_writev_stream: %s",
-                         ngtcp2_strerror((int)nwrite));
-            return -1;
-        }
-
-        if (nwrite == 0) {
-            break;
-        }
-
-        if (!arws_h3_amplification_allowed(
-                c->bytes_received, c->bytes_sent + (uint64_t)nwrite)) {
-            c->pending = 1;
-            return 0;
-        }
-
-        nsent = sendto(c->srv->fd, buf, (size_t)nwrite, 0,
-                       (const struct sockaddr *)&c->remote, c->remote_len);
-        if (nsent < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                ngtcp2_conn_update_pkt_tx_time(c->conn, now_ns);
                 c->pending = 1;
                 return 0;
             }
-            h3_debug_log("sendto: %s", strerror(errno));
-            return -1;
-        }
 
-        c->bytes_sent += (uint64_t)nsent;
-        *bytes_sent += (uint64_t)nsent;
-        made_progress = 1;
+            if (have_data && pdatalen >= 0) {
+                if (nghttp3_conn_add_write_offset(c->h3, stream_id,
+                                                  (size_t)pdatalen) != 0) {
+                    h3_debug_log("nghttp3_conn_add_write_offset failed");
+                    return -1;
+                }
+            }
+            ngtcp2_conn_update_pkt_tx_time(c->conn, now_ns);
 
-        if (have_data && pdatalen >= 0) {
-            if (nghttp3_conn_add_write_offset(c->h3, stream_id,
-                                              (size_t)pdatalen) != 0) {
-                h3_debug_log("nghttp3_conn_add_write_offset failed");
-                return -1;
+            iov[nbatch].iov_base = bufs[nbatch];
+            iov[nbatch].iov_len = (size_t)nwrite;
+            msgs[nbatch].msg_hdr.msg_name = &c->remote;
+            msgs[nbatch].msg_hdr.msg_namelen = c->remote_len;
+            msgs[nbatch].msg_hdr.msg_iov = &iov[nbatch];
+            msgs[nbatch].msg_hdr.msg_iovlen = 1;
+            nbatch++;
+
+            if (have_data && pdatalen == 0 && h3veccnt > 0) {
+                /* No stream bytes were accepted; avoid a tight loop. */
+                c->pending = 1;
+                batch_done = 1;
+                break;
             }
         }
 
-        ngtcp2_conn_update_pkt_tx_time(c->conn, now_ns);
+        if (nbatch == 0) {
+            break;
+        }
 
-        if (have_data && pdatalen == 0 && h3veccnt > 0) {
-            /* No stream bytes were accepted; avoid a tight loop. */
-            c->pending = 1;
-            return 0;
+        {
+            int sent = sendmmsg(c->srv->fd, msgs, nbatch, 0);
+            if (sent < 0) {
+                if (errno == EINTR || errno == EAGAIN ||
+                    errno == EWOULDBLOCK) {
+                    c->pending = 1;
+                    return 0;
+                }
+                h3_debug_log("sendmmsg: %s", strerror(errno));
+                return -1;
+            }
+            for (i = 0; i < (unsigned int)sent && i < nbatch; i++) {
+                c->bytes_sent += (uint64_t)msgs[i].msg_len;
+                *bytes_sent += (uint64_t)msgs[i].msg_len;
+            }
+            if ((unsigned int)sent < nbatch) {
+                c->pending = 1;
+                return 0;
+            }
+        }
+
+        packets += nbatch;
+        made_progress = 1;
+
+        if (batch_done) {
+            break;
         }
     }
 
-    if (iter == ARWS_H3_MAX_WRITE_ITERS) {
+    if (packets >= ARWS_H3_MAX_WRITE_ITERS) {
         c->pending = 1;
     } else {
         c->pending = made_progress ? 1 : 0;
@@ -2117,9 +2250,57 @@ static ArwsH3Conn *server_find_conn(ArwsH3Server *s, const struct sockaddr *sa,
     return NULL;
 }
 
+/* Send a stateless Retry (RFC 9000 section 8.1.2). The token is our rotating
+ * HMAC-SHA256 token and embeds the original DCID so the next Initial can be
+ * rebuilt with original_destination_connection_id + retry_source_connection_id. */
+static int h3_send_retry(ArwsH3Server *s, const struct sockaddr *sa,
+                         socklen_t salen, const ngtcp2_pkt_hd *hd,
+                         uint64_t now_ns)
+{
+    uint8_t token[ARWS_H3_TOKEN_LEN];
+    uint8_t scidbuf[ARWS_H3_SCID_LEN];
+    uint8_t buf[ARWS_H3_MAX_UDP_PAYLOAD];
+    ngtcp2_cid retry_scid;
+    ngtcp2_ssize nwrite;
+    struct iovec iov;
+    struct mmsghdr msg;
+    int sent;
+
+    if (hd->dcid.datalen < NGTCP2_MIN_INITIAL_DCIDLEN) {
+        return -1;
+    }
+    if (fill_random(scidbuf, sizeof(scidbuf)) != 0) {
+        return -1;
+    }
+    ngtcp2_cid_init(&retry_scid, scidbuf, sizeof(scidbuf));
+
+    if (arws_h3_token_issue(token, sa, (size_t)salen, hd->dcid.data,
+                            hd->dcid.datalen, retry_scid.data,
+                            retry_scid.datalen, now_ns) != 0) {
+        return -1;
+    }
+
+    nwrite = ngtcp2_crypto_write_retry(buf, sizeof(buf), hd->version,
+                                       &hd->scid, &retry_scid, &hd->dcid,
+                                       token, sizeof(token));
+    if (nwrite <= 0) {
+        return -1;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = buf;
+    iov.iov_len = (size_t)nwrite;
+    msg.msg_hdr.msg_name = (void *)sa;
+    msg.msg_hdr.msg_namelen = salen;
+    msg.msg_hdr.msg_iov = &iov;
+    msg.msg_hdr.msg_iovlen = 1;
+    sent = sendmmsg(s->fd, &msg, 1, 0);
+
+    return sent > 0 ? 0 : -1;
+}
+
 int arws_h3_server_recv(ArwsH3Server *s, uint64_t now_ns)
 {
-    uint8_t buf[ARWS_H3_MAX_UDP_DATAGRAM];
     int pending = 0;
     ArwsH3Conn *it;
 
@@ -2128,16 +2309,25 @@ int arws_h3_server_recv(ArwsH3Server *s, uint64_t now_ns)
     }
 
     for (;;) {
-        struct sockaddr_storage ss;
-        socklen_t sslen = (socklen_t)sizeof(ss);
-        ssize_t nread;
-        ArwsH3Conn *c;
-        ngtcp2_pkt_hd hd;
-        int rv;
+        struct mmsghdr msgs[ARWS_H3_RECV_BATCH];
+        struct iovec iov[ARWS_H3_RECV_BATCH];
+        struct sockaddr_storage addrs[ARWS_H3_RECV_BATCH];
+        uint8_t bufs[ARWS_H3_RECV_BATCH][ARWS_H3_RECV_BUF];
+        int nmsgs;
+        int mi;
 
-        nread = recvfrom(s->fd, buf, sizeof(buf), 0,
-                         (struct sockaddr *)&ss, &sslen);
-        if (nread < 0) {
+        memset(msgs, 0, sizeof(msgs));
+        for (mi = 0; mi < (int)ARWS_H3_RECV_BATCH; mi++) {
+            iov[mi].iov_base = bufs[mi];
+            iov[mi].iov_len = sizeof(bufs[mi]);
+            msgs[mi].msg_hdr.msg_name = &addrs[mi];
+            msgs[mi].msg_hdr.msg_namelen = (socklen_t)sizeof(addrs[mi]);
+            msgs[mi].msg_hdr.msg_iov = &iov[mi];
+            msgs[mi].msg_hdr.msg_iovlen = 1;
+        }
+
+        nmsgs = recvmmsg(s->fd, msgs, ARWS_H3_RECV_BATCH, MSG_DONTWAIT, NULL);
+        if (nmsgs < 0) {
             if (errno == EINTR) {
                 continue;
             }
@@ -2146,41 +2336,84 @@ int arws_h3_server_recv(ArwsH3Server *s, uint64_t now_ns)
             }
             return -1;
         }
-        if (nread == 0) {
-            continue;
+        if (nmsgs == 0) {
+            break;
         }
 
-        c = server_find_conn(s, (struct sockaddr *)&ss, sslen);
-        if (c == NULL) {
-            if (ngtcp2_accept(&hd, buf, (size_t)nread) != 0) {
+        for (mi = 0; mi < nmsgs; mi++) {
+            struct sockaddr_storage *ss = &addrs[mi];
+            socklen_t sslen = msgs[mi].msg_hdr.msg_namelen;
+            size_t nread = (size_t)msgs[mi].msg_len;
+            uint8_t *pkt = bufs[mi];
+            ArwsH3Conn *c;
+            ngtcp2_pkt_hd hd;
+            int rv;
+
+            if (nread == 0 ||
+                (msgs[mi].msg_hdr.msg_flags & MSG_TRUNC) != 0) {
                 continue;
             }
-            c = conn_new(s, (struct sockaddr *)&ss, sslen, &hd, now_ns);
+
+            c = server_find_conn(s, (struct sockaddr *)ss, sslen);
             if (c == NULL) {
+                if (ngtcp2_accept(&hd, pkt, nread) != 0) {
+                    continue;
+                }
+                if (hd.tokenlen == 0) {
+                    /* Address validation first: no connection state yet. */
+                    (void)h3_send_retry(s, (struct sockaddr *)ss, sslen,
+                                        &hd, now_ns);
+                    continue;
+                }
+                {
+                    uint8_t odcidbuf[ARWS_H3_TOKEN_ODCID_MAX];
+                    size_t odcid_len = 0;
+                    ngtcp2_cid odcid;
+                    ngtcp2_cid retry_scid;
+
+                    if (hd.tokenlen != ARWS_H3_TOKEN_LEN ||
+                        arws_h3_token_verify(hd.token,
+                                             ss, (size_t)sslen,
+                                             hd.dcid.data, hd.dcid.datalen,
+                                             odcidbuf, &odcid_len,
+                                             now_ns) != 0 ||
+                        odcid_len < NGTCP2_MIN_INITIAL_DCIDLEN) {
+                        (void)h3_send_retry(s, (struct sockaddr *)ss, sslen,
+                                            &hd, now_ns);
+                        continue;
+                    }
+                    ngtcp2_cid_init(&odcid, odcidbuf, odcid_len);
+                    /* The DCID of the token-bearing Initial is the Retry SCID. */
+                    retry_scid = hd.dcid;
+                    c = conn_new(s, (struct sockaddr *)ss, sslen, &hd,
+                                 &odcid, &retry_scid, now_ns);
+                    if (c == NULL) {
+                        continue;
+                    }
+                }
+            }
+
+            c->bytes_received += (uint64_t)nread;
+            c->ts = now_ns;
+
+            rv = ngtcp2_conn_read_pkt(c->conn, &c->path_storage.path, NULL,
+                                      pkt, nread, now_ns);
+            if (rv != 0) {
+                if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING ||
+                    rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_RETRY) {
+                    c->dead = 1;
+                } else {
+                    h3_debug_log("ngtcp2_conn_read_pkt: %s",
+                                 ngtcp2_strerror(rv));
+                    (void)conn_write_close(c, now_ns, rv);
+                    c->dead = 1;
+                }
                 continue;
             }
+
+            c->pending = 1;
+            conn_post_read(c);
         }
-
-        c->bytes_received += (uint64_t)nread;
-        c->ts = now_ns;
-
-        rv = ngtcp2_conn_read_pkt(c->conn, &c->path_storage.path, NULL, buf,
-                                  (size_t)nread, now_ns);
-        if (rv != 0) {
-            if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING ||
-                rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_RETRY) {
-                c->dead = 1;
-            } else {
-                h3_debug_log("ngtcp2_conn_read_pkt: %s",
-                             ngtcp2_strerror(rv));
-                (void)conn_write_close(c, now_ns, rv);
-                c->dead = 1;
-            }
-            continue;
-        }
-
-        c->pending = 1;
-        conn_post_read(c);
     }
 
     server_gc(s);

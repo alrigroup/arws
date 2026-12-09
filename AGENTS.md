@@ -117,6 +117,8 @@ Autonomous AI Agents operating within this codebase must strictly observe these 
 - ❌ **NEVER create/bind/close the HTTP/3 UDP socket with raw syscalls**: use the HAL (`ar_socket_create`, `ar_socket_reuseaddr/reuseport`, `ar_socket_set_nonblock`, `ar_socket_bind`, `ar_socket_close`). Only datagram send/recv use POSIX primitives because the HAL exposes stream send/recv only.
 - ❌ **NEVER raise the Rapid Reset threshold above 50 resets/second**: `ARWS_H2_MAX_RST_PER_SEC` is a SPEC-07 security invariant; exceeding it must emit `GOAWAY` with `NGHTTP2_ENHANCE_YOUR_CALM`.
 - ❌ **NEVER advertise `h3` on the TCP TLS listener**: `h3` is negotiated inside the QUIC TLS context (`arws_h3.c`); TCP ALPN advertises only `h2`/`http/1.1`.
+- ❌ **NEVER create a QUIC connection from a tokenless Initial**: answer with a stateless Retry (`ngtcp2_crypto_write_retry`) and only allocate `ngtcp2_conn` after verifying the HMAC-SHA256 token (client address + original DCID + Retry SCID). Tokenless Initials must not consume connection state.
+- ❌ **NEVER use per-packet `recvfrom`/`sendto` in the HTTP/3 hot path**: batch datagrams with `recvmmsg`/`sendmmsg` (8 messages per call) on the non-blocking `ArPoll` socket.
 
 ---
 

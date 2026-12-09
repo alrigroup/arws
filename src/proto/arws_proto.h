@@ -28,7 +28,10 @@ extern "C" {
 #define ARWS_H3_MAX_AMPLIFICATION      3U    /* Limite RFC 9000 antes de Retry token */
 
 #define ARWS_H3_MAX_UDP_PAYLOAD        1350U
-#define ARWS_H3_TOKEN_LEN              32U   /* HMAC-SHA256 truncado */
+/* Retry token: epoch(8) + odcid_len(1) + odcid(20) + HMAC-SHA256(32) + pad.
+ * Binding the ODCID lets the stateless Retry reconstruct original_dcid and
+ * retry_source_connection_id per RFC 9000 section 7.3. */
+#define ARWS_H3_TOKEN_LEN              64U
 #define ARWS_H3_TOKEN_LIFETIME_NS      (10ULL * 1000ULL * 1000ULL * 1000ULL)
 
 typedef enum {
@@ -127,11 +130,18 @@ int arws_h3_server_flush(ArwsH3Server *s, uint64_t now_ns);
 uint64_t arws_h3_server_next_expiry(const ArwsH3Server *s);
 void arws_h3_server_on_timer(ArwsH3Server *s, uint64_t now_ns);
 
-/* Anti-amplification / Retry token helpers (exported for unit tests). */
+/* Anti-amplification / Retry token helpers (exported for unit tests).
+ * The token is stateless: it embeds the original DCID and is bound to the
+ * client address and the server Retry SCID via HMAC-SHA256. */
 int arws_h3_token_issue(uint8_t out[ARWS_H3_TOKEN_LEN], const void *addr,
-                        size_t addr_len, uint64_t now_ns);
-int arws_h3_token_verify(const uint8_t token[ARWS_H3_TOKEN_LEN], const void *addr,
-                         size_t addr_len, uint64_t now_ns);
+                        size_t addr_len, const void *odcid, size_t odcid_len,
+                        const void *retry_scid, size_t retry_scid_len,
+                        uint64_t now_ns);
+int arws_h3_token_verify(const uint8_t token[ARWS_H3_TOKEN_LEN],
+                         const void *addr, size_t addr_len,
+                         const void *retry_scid, size_t retry_scid_len,
+                         uint8_t *out_odcid, size_t *out_odcid_len,
+                         uint64_t now_ns);
 int arws_h3_amplification_allowed(uint64_t bytes_received, uint64_t bytes_sent);
 
 /* ------------------------------------------------------------------------- */

@@ -383,6 +383,53 @@ static void test_h2_head_has_no_body(void) {
     printf("[PASS] test_h2_head_has_no_body\n");
 }
 
+static void test_h3_retry_token(void) {
+    uint8_t token[ARWS_H3_TOKEN_LEN];
+    uint8_t odcid_out[20];
+    size_t odcid_out_len = 0;
+    uint8_t addr[16] = { 0x7f, 0, 0, 1 };
+    uint8_t odcid[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    uint8_t scid[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6 };
+    uint64_t now = 1234567890123456ULL;
+
+    assert(arws_h3_token_issue(token, addr, sizeof(addr), odcid,
+                               sizeof(odcid), scid, sizeof(scid), now) == 0);
+    assert(arws_h3_token_verify(token, addr, sizeof(addr), scid,
+                                sizeof(scid), odcid_out, &odcid_out_len,
+                                now) == 0);
+    assert(odcid_out_len == sizeof(odcid));
+    assert(memcmp(odcid_out, odcid, sizeof(odcid)) == 0);
+
+    /* Wrong client address is rejected. */
+    addr[3] = 2;
+    assert(arws_h3_token_verify(token, addr, sizeof(addr), scid,
+                                sizeof(scid), odcid_out, &odcid_out_len,
+                                now) != 0);
+    addr[3] = 1;
+
+    /* Wrong Retry SCID (connection binding) is rejected. */
+    scid[0] ^= 0xff;
+    assert(arws_h3_token_verify(token, addr, sizeof(addr), scid,
+                                sizeof(scid), odcid_out, &odcid_out_len,
+                                now) != 0);
+    scid[0] ^= 0xff;
+
+    /* Tampered MAC is rejected. */
+    token[ARWS_H3_TOKEN_LEN - 8] ^= 0x01;
+    assert(arws_h3_token_verify(token, addr, sizeof(addr), scid,
+                                sizeof(scid), odcid_out, &odcid_out_len,
+                                now) != 0);
+    token[ARWS_H3_TOKEN_LEN - 8] ^= 0x01;
+
+    /* Token expires outside its 10 second epoch. */
+    assert(arws_h3_token_verify(token, addr, sizeof(addr), scid,
+                                sizeof(scid), odcid_out, &odcid_out_len,
+                                now + ARWS_H3_TOKEN_LIFETIME_NS) != 0);
+
+    g_ok++;
+    printf("[PASS] test_h3_retry_token\n");
+}
+
 int main(void) {
     printf("=== ARWS D5 / SPEC-07 Protocol Tests ===\n");
     test_early_hints();
@@ -390,6 +437,7 @@ int main(void) {
     test_h2_roundtrip();
     test_h2_rapid_reset();
     test_h2_head_has_no_body();
+    test_h3_retry_token();
     printf("All %d D5 protocol tests passed.\n", g_ok);
     return 0;
 }

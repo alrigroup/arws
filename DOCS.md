@@ -764,8 +764,10 @@ typedef struct {
 
 - QUIC transport via `ngtcp2` + `nghttp3`, TLS 1.3 via `libngtcp2_crypto_ossl`.
 - One UDP socket per worker (`SO_REUSEPORT`), owned by the `ArPoll` loop; timers drive loss detection/PTO.
+- Datagram I/O is batched with `recvmmsg`/`sendmmsg` (8 messages per call) on the non-blocking socket.
 - Connection lookup by remote 4-tuple; streams are dispatched outside nghttp3 callbacks.
-- HMAC-SHA256 retry-token helpers (`arws_h3_token_issue/verify`, exported for tests) and a hard `sent <= 3 * received` anti-amplification rule.
+- **Stateless Retry (RFC 9000 §8.1.2):** a tokenless Initial never allocates a connection; the server answers with a Retry packet. The rotating HMAC-SHA256 token binds the client address, the original DCID and the Retry SCID, and the token-bearing Initial restores `original_destination_connection_id` + `retry_source_connection_id` (§7.3). Invalid/expired tokens get a fresh Retry.
+- Hard `sent <= 3 * received` anti-amplification rule before every datagram.
 - ALPN `h3` is negotiated inside the QUIC TLS context.
 
 #### 103 Early Hints (`arws_early_hints.c`)
