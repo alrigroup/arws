@@ -950,8 +950,7 @@ static void *client_handler_loop(void *arg) {
                                     (strcmp(type_str, "stream") == 0);
 
                     char hosts_buf[256];
-                    strncpy(hosts_buf, host[0] ? host : "*", sizeof(hosts_buf) - 1);
-                    hosts_buf[sizeof(hosts_buf) - 1] = '\0';
+                    snprintf(hosts_buf, sizeof(hosts_buf), "%s", host[0] ? host : "*");
                     char *saveptr = NULL;
                     char *h_tok = strtok_r(hosts_buf, ",", &saveptr);
 
@@ -1010,8 +1009,7 @@ static void *client_handler_loop(void *arg) {
                     int backend_id = arws_register_backend(name, client_fd);
                     if (backend_id > 0) {
                         char hosts_buf[256];
-                        strncpy(hosts_buf, host[0] ? host : "*", sizeof(hosts_buf) - 1);
-                        hosts_buf[sizeof(hosts_buf) - 1] = '\0';
+                        snprintf(hosts_buf, sizeof(hosts_buf), "%s", host[0] ? host : "*");
                         char *saveptr = NULL;
                         char *h_tok = strtok_r(hosts_buf, ",", &saveptr);
                         while (h_tok) {

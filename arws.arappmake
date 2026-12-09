@@ -16,7 +16,7 @@ ALRIGROUP@APPMAKE
     "steps": [
       {
         "name": "cc",
-        "cmd": "gcc -shared -fPIC -std=c11 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -O2 -Isrc -I$ARCORE/include -o $STAGING/libarws.arlib src/arws_entry.c src/arws_gateway.c src/arws_utils.c src/arws_config.c src/arws_ratelimit.c src/arws_session.c src/arws_cache.c src/arws_proxy.c src/arws_stream_proxy.c src/arws_upstream.c src/arws_health.c src/modes.c src/router_ex.c src/registry.c src/dispatcher.c src/server.c src/arws_conn_wheel.c src/cJSON.c src/proto/arws_proto.c src/proto/arws_early_hints.c src/proto/arws_h2.c src/proto/arws_h3.c -L$ARCORE/lib -L$ARCORE/../build-linux/src -larkernel -larhal -larlog -laripc_v2 -larfds -lnghttp2 -lngtcp2_crypto_ossl -lngtcp2 -lnghttp3 -lssl -lcrypto -lpthread"
+        "cmd": "gcc -shared -fPIC -std=c11 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Wpedantic -Werror -Isrc -I$ARCORE/include -o $STAGING/libarws.arlib src/arws_entry.c src/arws_gateway.c src/arws_utils.c src/arws_config.c src/arws_ratelimit.c src/arws_session.c src/arws_cache.c src/arws_proxy.c src/arws_stream_proxy.c src/arws_upstream.c src/arws_health.c src/modes.c src/router_ex.c src/registry.c src/dispatcher.c src/server.c src/arws_conn_wheel.c src/cJSON.c src/proto/arws_proto.c src/proto/arws_early_hints.c src/proto/arws_h2.c src/proto/arws_h3.c -L$ARCORE/lib -L$ARCORE/../build-linux/src -larkernel -larhal -larlog -laripc_v2 -larfds -lnghttp2 -lngtcp2_crypto_ossl -lngtcp2 -lnghttp3 -lssl -lcrypto -lpthread"
       }
     ]
   },

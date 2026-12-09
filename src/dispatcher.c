@@ -221,8 +221,7 @@ int arws_dispatch(ClientConnection *conn, HttpRequest *req, const char *effectiv
             snprintf(final_target, sizeof(final_target), "http://%s:%d",
                      selected_node->host, selected_node->port);
         } else {
-            strncpy(final_target, route.proxy_target, sizeof(final_target) - 1);
-            final_target[sizeof(final_target) - 1] = '\0';
+            snprintf(final_target, sizeof(final_target), "%s", route.proxy_target);
         }
 
         int fwd_res = arws_stream_proxy_forward(conn, req, final_target);

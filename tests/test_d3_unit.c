@@ -56,14 +56,19 @@ static void test_cache_empty_key(void) {
     char out[16];
     check(arws_cache_make_key(out, sizeof(out), "GET", "h", "/p", NULL) >= 0,
           "cache_make_key builds a normal key");
-    check(arws_cache_make_key(out, 2, "GET", "h", "/p", NULL) == -1,
+    /* Pass the size through a volatile so the compiler cannot prove the
+     * truncation at build time and emit -Wformat-truncation; the runtime
+     * fail-closed path is what we are actually testing. */
+    volatile int tiny = 2;
+    check(arws_cache_make_key(out, tiny, "GET", "h", "/p", NULL) == -1,
           "cache_make_key errors on truncation (fail-closed)");
     check(out[0] == '\0', "cache_make_key output is empty on truncation");
 }
 
 static void test_cache_make_key_truncation(void) {
     char out[8];
-    check(arws_cache_make_key(out, sizeof(out), "GET", "host", "/long/path", "q") == -1,
+    volatile int size = (int)sizeof(out);
+    check(arws_cache_make_key(out, size, "GET", "host", "/long/path", "q") == -1,
           "cache_make_key fail-closed on truncation");
     check(out[0] == '\0', "cache_make_key output cleared on truncation");
 }
