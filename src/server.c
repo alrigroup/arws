@@ -619,11 +619,34 @@ int server_conn_write(ClientConnection *conn, const void *buf, int num) {
         return num;
     }
     if (conn->fd < 0) return -1;
-    errno = 0;
-    if (conn->ssl) {
-        return ar_ssl_write(conn->ssl, buf, num);
+    const char *p = (const char *)buf;
+    int sent = 0;
+    while (sent < num) {
+        errno = 0;
+        int w = conn->ssl
+                    ? ar_ssl_write(conn->ssl, p + sent, num - sent)
+                    : ar_socket_send(conn->fd, p + sent, (size_t)(num - sent));
+        if (w > 0) {
+            sent += w;
+            continue;
+        }
+        if (w == -EINTR || errno == EINTR) continue;
+        if (w == -EAGAIN || w == -EWOULDBLOCK || errno == EAGAIN || errno == EWOULDBLOCK) {
+            ArPoll *wp = ar_poll_create();
+            if (!wp) return -1;
+            if (ar_poll_add(wp, conn->fd, AR_EVENT_WRITE, NULL) != 0) {
+                ar_poll_destroy(wp);
+                return -1;
+            }
+            ArPollEvent ev;
+            int r = ar_poll_wait(wp, &ev, 1, 10000);
+            ar_poll_destroy(wp);
+            if (r <= 0 || (ev.events & AR_EVENT_ERROR)) return -1;
+            continue;
+        }
+        return -1;
     }
-    return ar_socket_send(conn->fd, buf, (size_t)num);
+    return sent;
 }
 
 static void arm_write_event(ArwsConnSlot *conn) {
