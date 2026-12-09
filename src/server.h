@@ -97,6 +97,9 @@ int  server_conn_proto_version(const ClientConnection *conn);
 int  server_conn_sendfile_slice(ClientConnection *conn, int memfd, uint64_t offset, size_t size,
                                 const char *preformatted_hdr, size_t hdr_len);
 void server_conn_set_keepalive(ClientConnection *conn, int enable);
+/* True when the connection may serve another request after this response:
+ * keep-alive enabled and the per-connection request budget is not exhausted. */
+int  server_conn_should_keepalive(const ClientConnection *conn);
 const char *server_conn_get_trace_id(const ClientConnection *conn);
 int  server_conn_get_fd(ClientConnection *conn);
 void server_conn_close(ClientConnection *conn);

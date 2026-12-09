@@ -119,6 +119,7 @@ Autonomous AI Agents operating within this codebase must strictly observe these 
 - ❌ **NEVER advertise `h3` on the TCP TLS listener**: `h3` is negotiated inside the QUIC TLS context (`arws_h3.c`); TCP ALPN advertises only `h2`/`http/1.1`.
 - ❌ **NEVER create a QUIC connection from a tokenless Initial**: answer with a stateless Retry (`ngtcp2_crypto_write_retry`) and only allocate `ngtcp2_conn` after verifying the HMAC-SHA256 token (client address + original DCID + Retry SCID). Tokenless Initials must not consume connection state.
 - ❌ **NEVER use per-packet `recvfrom`/`sendto` in the HTTP/3 hot path**: batch datagrams with `recvmmsg`/`sendmmsg` (8 messages per call) on the non-blocking `ArPoll` socket.
+- ❌ **NEVER advertise `Connection: keep-alive` past the per-connection budget**: all response paths (dynamic, static/memfd, 304) and the reverse proxy must use `server_conn_should_keepalive(conn)`; on the budgeted last request emit `Connection: close` while keeping the upstream socket in the thread-local pool.
 
 ---
 

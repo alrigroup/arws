@@ -144,12 +144,14 @@ int arws_dispatch(ClientConnection *conn, HttpRequest *req, const char *effectiv
                 if (strcasecmp(req->headers[i].name, "If-None-Match") == 0 &&
                     strcmp(req->headers[i].value, expected_etag) == 0) {
                     char hdr_304[160];
+                    const char *conn_hdr = server_conn_should_keepalive(conn)
+                                               ? "keep-alive" : "close";
                     int n304 = snprintf(hdr_304, sizeof(hdr_304),
                                         "HTTP/1.1 304 Not Modified\r\n"
                                         "ETag: %s\r\n"
                                         "Content-Length: 0\r\n"
-                                        "Connection: keep-alive\r\n\r\n",
-                                        expected_etag);
+                                        "Connection: %s\r\n\r\n",
+                                        expected_etag, conn_hdr);
                     int rc = 0;
                     if (n304 > 0 && n304 < (int)sizeof(hdr_304)) {
                         ar_iovec_t iov = { .iov_base = hdr_304, .iov_len = (size_t)n304 };
@@ -169,18 +171,21 @@ int arws_dispatch(ClientConnection *conn, HttpRequest *req, const char *effectiv
                                     ? "no-cache"
                                     : "no-store");
         char hdr[512];
+        const char *conn_hdr = server_conn_should_keepalive(conn)
+                                   ? "keep-alive" : "close";
         int hlen = snprintf(hdr, sizeof(hdr),
                             "HTTP/1.1 %s\r\n"
                             "Content-Type: %s\r\n"
                             "Content-Length: %llu\r\n"
                             "Cache-Control: %s\r\n"
                             "ETag: \"%08x\"\r\n"
-                            "Connection: keep-alive\r\n\r\n",
+                            "Connection: %s\r\n\r\n",
                             route.memfd_is_notfound ? "404 Not Found" : "200 OK",
                             ctype,
                             (unsigned long long)route.memfd_size,
                             cc,
-                            route.memfd_crc32);
+                            route.memfd_crc32,
+                            conn_hdr);
         /* SPEC-07: optional 103 Early Hints for ARWE HTML routes (HTTP/1.1). */
         if (!is_head && arws_config_get_early_hints() &&
             strstr(ctype, "text/html") != NULL) {

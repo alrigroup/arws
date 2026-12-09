@@ -396,6 +396,61 @@ static int response_has_connection_close(const unsigned char *buf, int header_en
     return 0;
 }
 
+/* Build a client-facing copy of the upstream header block that forces
+ * "Connection: close". The upstream socket is left untouched, so it can
+ * still be returned to the thread-local pool for the next request. */
+#define ARWS_STREAM_HDR_MAX 8192
+
+static int build_client_close_header(const unsigned char *buf, int header_end,
+                                     char *out, size_t cap) {
+    size_t o = 0;
+    int i = 0;
+    int replaced = 0;
+
+    if (header_end <= 0 || cap == 0) return -1;
+
+    while (i < header_end) {
+        int line_end = i;
+        int next;
+
+        while (line_end < header_end && buf[line_end] != '\n') line_end++;
+        next = (line_end < header_end) ? line_end + 1 : header_end;
+
+        if (line_end - i >= 11 &&
+            strncasecmp((const char *)buf + i, "Connection:", 11) == 0) {
+            if (!replaced) {
+                int n = snprintf(out + o, cap - o, "Connection: close\r\n");
+                if (n < 0 || (size_t)n >= cap - o) return -1;
+                o += (size_t)n;
+                replaced = 1;
+            }
+            i = next;
+            continue;
+        }
+
+        {
+            size_t len = (size_t)(next - i);
+            if (o + len >= cap) return -1;
+            memcpy(out + o, buf + i, len);
+            o += len;
+        }
+        i = next;
+    }
+
+    if (!replaced) {
+        /* Header block ends with CRLF CRLF: inject before the blank line. */
+        if (o < 2 || out[o - 2] != '\r' || out[o - 1] != '\n') return -1;
+        o -= 2;
+        {
+            int n = snprintf(out + o, cap - o, "Connection: close\r\n\r\n");
+            if (n < 0 || (size_t)n >= cap - o) return -1;
+            o += (size_t)n;
+        }
+    }
+
+    return (int)o;
+}
+
 static int is_websocket_upgrade(const HttpRequest *req) {
     if (!req) return 0;
     for (int i = 0; i < req->header_count; i++) {
@@ -553,10 +608,40 @@ int arws_stream_proxy_forward(ClientConnection *conn, HttpRequest *req,
         upstream_close = 1;
     }
 
-    if (write_end > 0 &&
-        server_conn_write(conn, (const char *)tl_resp_buf, write_end) < 0) {
-        ar_socket_close(target_fd);
-        return -1;
+    int eof_delimited = (!no_body && !chunked && content_len < 0);
+    int client_close = upstream_close || eof_delimited ||
+                       !server_conn_should_keepalive(conn);
+    if (client_close) {
+        server_conn_set_keepalive(conn, 0);
+    }
+
+    if (write_end > 0) {
+        if (client_close) {
+            char hdr[ARWS_STREAM_HDR_MAX];
+            int nh = build_client_close_header(tl_resp_buf, header_end, hdr,
+                                               sizeof(hdr));
+            int body_part = write_end - header_end;
+
+            if (nh > 0) {
+                if (server_conn_write(conn, hdr, nh) < 0 ||
+                    (body_part > 0 &&
+                     server_conn_write(conn,
+                                       (const char *)tl_resp_buf + header_end,
+                                       body_part) < 0)) {
+                    ar_socket_close(target_fd);
+                    return -1;
+                }
+            } else if (server_conn_write(conn, (const char *)tl_resp_buf,
+                                         write_end) < 0) {
+                /* Header too large to rewrite: forward it and close. */
+                ar_socket_close(target_fd);
+                return -1;
+            }
+        } else if (server_conn_write(conn, (const char *)tl_resp_buf,
+                                     write_end) < 0) {
+            ar_socket_close(target_fd);
+            return -1;
+        }
     }
 
     if (status == 101) {

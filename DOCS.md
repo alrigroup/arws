@@ -295,6 +295,7 @@ typedef struct {
 | `void server_set_bind_address(const char *addr)` | Set server bind address before start |
 | `void server_set_logger(void (*fn)(const char *, ...))` | Set custom logger function |
 | `int server_path_safe(const char *path)` | Validate path against traversal attacks (returns 0 if unsafe) |
+| `int server_conn_should_keepalive(const ClientConnection *conn)` | True if the connection may serve another request (keep-alive on and `reqs_served + 1 < ARWS_KEEPALIVE_MAX_REQS`); used by responses and the reverse proxy to emit `Connection: close` on the budgeted last request |
 
 #### Constants
 
@@ -307,6 +308,7 @@ typedef struct {
 | `POOL_SIZE` | `512` | Worker threads in the pool |
 | `QUEUE_SIZE` | `16384` | Job queue depth |
 | `ARWS_MAX_TRUSTED_PROXIES` | `32` | Maximum trusted proxy CIDR entries |
+| `ARWS_KEEPALIVE_MAX_REQS` | `1000` | Requests served per connection before the server advertises `Connection: close` |
 | `MODE_INSECURE` | `0` | HTTP mode |
 | `MODE_SECURE` | `1` | HTTPS mode (TLS termination) |
 
@@ -352,6 +354,8 @@ typedef struct {
 |---|---|---|
 | `ARWS_STREAM_BUF_SIZE` | `65536` | I/O buffer size for stream piping (64 KiB) |
 | `ARWS_STREAM_TIMEOUT_MS` | `30000` | Stream idle timeout (30 seconds) |
+
+**Connection semantics**: the upstream socket is pooled thread-locally independently of the client connection. When the client has reached `ARWS_KEEPALIVE_MAX_REQS` (or the upstream forces close / the body is EOF-delimited), the forwarded response header is rewritten to `Connection: close` while the upstream socket is still returned to the pool for the next request.
 
 ---
 

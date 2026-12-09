@@ -534,6 +534,11 @@ void server_conn_set_keepalive(ClientConnection *conn, int enable) {
     }
 }
 
+int server_conn_should_keepalive(const ClientConnection *conn) {
+    return conn && conn->keep_alive &&
+           (conn->reqs_served + 1U < ARWS_KEEPALIVE_MAX_REQS);
+}
+
 int server_conn_get_fd(ClientConnection *conn) {
     return conn ? conn->fd : -1;
 }
@@ -940,7 +945,7 @@ void server_send_response(ClientConnection *conn, int status, const char *conten
     if (!conn) return;
     size_t body_len = (status == 204 || status == 304 || !body) ? 0 : strlen(body);
     const char *ctype = (content_type && !has_crlf(content_type)) ? content_type : "text/plain";
-    const char *conn_hdr = (conn->keep_alive && conn->reqs_served + 1 < ARWS_KEEPALIVE_MAX_REQS)
+    const char *conn_hdr = server_conn_should_keepalive(conn)
                            ? "keep-alive" : "close";
 
     char hdr_buf[4096];
@@ -1051,7 +1056,7 @@ int server_serve_file(ClientConnection *conn, const char *filepath, const char *
     }
     long fsize = (long)st.st_size;
 
-    const char *conn_hdr = (conn->keep_alive && conn->reqs_served + 1 < ARWS_KEEPALIVE_MAX_REQS)
+    const char *conn_hdr = server_conn_should_keepalive(conn)
                            ? "keep-alive" : "close";
 
     char hdr_buf[2048];
