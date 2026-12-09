@@ -65,21 +65,21 @@ static int probe_tcp_node(const char *host, int port, int timeout_ms) {
     if (ret == 0) {
         alive = 1;
     } else {
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(sock, &wfds);
-
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-
-        int sel = select(sock + 1, NULL, &wfds, NULL, &tv);
-        if (sel > 0) {
-            int err = 0;
-            socklen_t len = sizeof(err);
-            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0) {
-                alive = 1;
+        ArPoll *poll = ar_poll_create();
+        if (poll != NULL) {
+            if (ar_poll_add(poll, sock, AR_EVENT_WRITE, NULL) == 0) {
+                ArPollEvent ev;
+                int sel = ar_poll_wait(poll, &ev, 1, timeout_ms);
+                if (sel > 0 && (ev.events & (AR_EVENT_WRITE | AR_EVENT_ERROR))) {
+                    int err = 0;
+                    socklen_t len = sizeof(err);
+                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0) {
+                        alive = 1;
+                    }
+                }
+                ar_poll_remove(poll, sock);
             }
+            ar_poll_destroy(poll);
         }
     }
 

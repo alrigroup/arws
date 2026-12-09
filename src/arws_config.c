@@ -17,6 +17,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -46,6 +48,7 @@ static int config_loaded = 0;
 static char config_path[256] = "";
 static char global_mode[16] = "production";
 static int cache_ttl_config = 60;
+static int early_hints_config = 0;
 static ModeOverride overrides[MAX_OVERRIDES];
 static int override_count = 0;
 
@@ -167,6 +170,30 @@ static void trim(char *s) {
     char *start = s;
     while (*start && (*start == ' ' || *start == '\t')) start++;
     if (start != s) memmove(s, start, strlen(start) + 1);
+}
+
+/* Bounded copy with explicit NUL termination (no silent truncation). */
+static void cfg_copy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Strict base-10 integer parse (replaces atoi with range/overflow checks). */
+static int cfg_parse_int(const char *s, int *out) {
+    if (!s || !out) return -1;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return -1;
+    if (v < INT_MIN || v > INT_MAX) return -1;
+    *out = (int)v;
+    return 0;
 }
 
 static int path_matches_pattern(const char *path, const char *pattern) {
@@ -359,7 +386,7 @@ int arws_config_load(const char *path) {
 
     char resolved_path[512];
     resolve_config_path(path, resolved_path, sizeof(resolved_path));
-    strncpy(config_path, resolved_path, sizeof(config_path) - 1);
+    cfg_copy(config_path, sizeof(config_path), resolved_path);
 
     FILE *f = fopen(resolved_path, "r");
     if (!f) {
@@ -436,14 +463,13 @@ int arws_config_load(const char *path) {
 
                     if (strncmp(val, "stream ", 7) == 0) {
                         is_stream = 1;
-                        strncpy(target_buf, val + 7, sizeof(target_buf) - 1);
+                        snprintf(target_buf, sizeof(target_buf), "%s", val + 7);
                     } else if (strncmp(val, "redirect ", 9) == 0) {
                         is_redirect = 1;
-                        strncpy(target_buf, val + 9, sizeof(target_buf) - 1);
+                        snprintf(target_buf, sizeof(target_buf), "%s", val + 9);
                     } else {
-                        strncpy(target_buf, val, sizeof(target_buf) - 1);
+                        snprintf(target_buf, sizeof(target_buf), "%s", val);
                     }
-                    target_buf[sizeof(target_buf) - 1] = '\0';
                     trim(target_buf);
                     int tlen = (int)strlen(target_buf);
                     if (tlen >= 2 && target_buf[0] == '"' && target_buf[tlen - 1] == '"') {
@@ -464,24 +490,24 @@ int arws_config_load(const char *path) {
                             arws_add_stream_route(path, "*", host,
                                                   arws_config_get_global_mode(), target);
                             if (stream_route_count < MAX_OVERRIDES) {
-                                strncpy(stream_routes[stream_route_count].host, host,
-                                        sizeof(stream_routes[0].host) - 1);
-                                strncpy(stream_routes[stream_route_count].path, path,
-                                        sizeof(stream_routes[0].path) - 1);
-                                strncpy(stream_routes[stream_route_count].target_url, target,
-                                        sizeof(stream_routes[0].target_url) - 1);
+                                cfg_copy(stream_routes[stream_route_count].host,
+                                         sizeof(stream_routes[0].host), host);
+                                cfg_copy(stream_routes[stream_route_count].path,
+                                         sizeof(stream_routes[0].path), path);
+                                cfg_copy(stream_routes[stream_route_count].target_url,
+                                         sizeof(stream_routes[0].target_url), target);
                                 stream_route_count++;
                             }
                         } else {
                             arws_add_proxy_route(path, "*", host,
                                                  arws_config_get_global_mode(), target);
                             if (proxy_route_count < MAX_OVERRIDES) {
-                                strncpy(proxy_routes[proxy_route_count].host, host,
-                                        sizeof(proxy_routes[0].host) - 1);
-                                strncpy(proxy_routes[proxy_route_count].path, path,
-                                        sizeof(proxy_routes[0].path) - 1);
-                                strncpy(proxy_routes[proxy_route_count].target_url, target,
-                                        sizeof(proxy_routes[0].target_url) - 1);
+                                cfg_copy(proxy_routes[proxy_route_count].host,
+                                         sizeof(proxy_routes[0].host), host);
+                                cfg_copy(proxy_routes[proxy_route_count].path,
+                                         sizeof(proxy_routes[0].path), path);
+                                cfg_copy(proxy_routes[proxy_route_count].target_url,
+                                         sizeof(proxy_routes[0].target_url), target);
                                 proxy_route_count++;
                             }
                         }
@@ -495,14 +521,12 @@ int arws_config_load(const char *path) {
                             }
                         }
 
-                        strncpy(overrides[idx].host, host,
-                                sizeof(overrides[0].host) - 1);
-                        strncpy(overrides[idx].path, path,
-                                sizeof(overrides[0].path) - 1);
+                        cfg_copy(overrides[idx].host, sizeof(overrides[0].host), host);
+                        cfg_copy(overrides[idx].path, sizeof(overrides[0].path), path);
                         overrides[idx].no_cache = 0;
 
                         char value[256];
-                        strncpy(value, val, sizeof(value) - 1);
+                        cfg_copy(value, sizeof(value), val);
                         char *flags = strchr(value, ' ');
                         if (flags) {
                             *flags++ = '\0';
@@ -510,7 +534,7 @@ int arws_config_load(const char *path) {
                             if (strcasecmp(flags, "no-cache") == 0 || strcasecmp(flags, "no_cache") == 0)
                                 overrides[idx].no_cache = 1;
                         }
-                        strncpy(overrides[idx].mode, value, sizeof(overrides[0].mode) - 1);
+                        cfg_copy(overrides[idx].mode, sizeof(overrides[0].mode), value);
 
                         if (strcasecmp(value, "no-cache") == 0 || strcasecmp(value, "no_cache") == 0) {
                             overrides[idx].mode[0] = '\0';
@@ -540,13 +564,17 @@ int arws_config_load(const char *path) {
             strncpy(global_mode, eq, sizeof(global_mode) - 1);
             global_mode[sizeof(global_mode) - 1] = '\0';
         } else if (strcasecmp(line, "port") == 0) {
-            int p = atoi(eq);
-            if (p > 0 && p <= 65535) config_port = p;
+            int p = 0;
+            if (cfg_parse_int(eq, &p) == 0 && p > 0 && p <= 65535) config_port = p;
         } else if (strcasecmp(line, "bind") == 0) {
-            strncpy(config_bind, eq, sizeof(config_bind) - 1);
+            cfg_copy(config_bind, sizeof(config_bind), eq);
         } else if (strcasecmp(line, "cache_ttl") == 0) {
-            int v = atoi(eq);
-            if (v >= 0) cache_ttl_config = v;
+            int v = 0;
+            if (cfg_parse_int(eq, &v) == 0 && v >= 0) cache_ttl_config = v;
+        } else if (strcasecmp(line, "early_hints") == 0) {
+            early_hints_config = (strcasecmp(eq, "1") == 0 ||
+                                  strcasecmp(eq, "true") == 0 ||
+                                  strcasecmp(eq, "on") == 0) ? 1 : 0;
         } else if (strcasecmp(line, "maintenance_ips") == 0) {
             cJSON *arr = cJSON_Parse(eq);
             if (cJSON_IsArray(arr)) {
@@ -662,8 +690,8 @@ int arws_config_get_port(void) {
 
     const char *env = getenv("ARWS_PORT");
     if (env) {
-        int p = atoi(env);
-        if (p > 0 && p <= 65535) return p;
+        int p = 0;
+        if (cfg_parse_int(env, &p) == 0 && p > 0 && p <= 65535) return p;
     }
 
     if (arws_config_get_mode() == ARWS_MODE_PRODUCTION)
@@ -848,6 +876,14 @@ int arws_config_get_cache_ttl(void) {
     ttl = cache_ttl_config;
     ar_mutex_unlock(config_mutex);
     return ttl;
+}
+
+int arws_config_get_early_hints(void) {
+    int enabled;
+    ar_mutex_lock(config_mutex);
+    enabled = early_hints_config;
+    ar_mutex_unlock(config_mutex);
+    return enabled;
 }
 
 int arws_config_set_cache_ttl(int seconds) {

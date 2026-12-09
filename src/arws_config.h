@@ -43,6 +43,7 @@ const char* arws_config_get_global_mode(void);
 int  arws_config_has_override(const char *host, const char *path);
 int  arws_config_get_cache_ttl(void);
 int  arws_config_set_cache_ttl(int seconds);
+int  arws_config_get_early_hints(void);
 int  arws_config_is_no_cache(const char *host, const char *path);
 int  arws_config_add_proxy_route(const char *host, const char *path, const char *target_url);
 int  arws_config_has_proxy_route(const char *host, const char *path);

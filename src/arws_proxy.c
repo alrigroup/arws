@@ -10,13 +10,16 @@
 #include "log.h"
 #include "aros_hal.h"
 #include <string.h>
+#ifndef _WIN32
+#include <strings.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
-#else
-#include <sys/select.h>
 #endif
 
 static int parse_url(const char *url, char *host, int host_size,
@@ -67,9 +70,56 @@ int arws_proxy_init(void) {
     return 0;
 }
 
+static _Thread_local ArPoll *tl_proxy_poll = NULL;
+
+static int proxy_poll_read(int fd, int timeout_ms) {
+    if (!tl_proxy_poll) {
+        tl_proxy_poll = ar_poll_create();
+        if (!tl_proxy_poll) return -1;
+    }
+    if (ar_poll_add(tl_proxy_poll, fd, 1, NULL) < 0) return -1;
+    ArPollEvent ev;
+    int r = ar_poll_wait(tl_proxy_poll, &ev, 1, timeout_ms);
+    ar_poll_remove(tl_proxy_poll, fd);
+    return r;
+}
+
+/* Release the thread-local poll set before the owning worker thread exits. */
+void arws_proxy_thread_cleanup(void) {
+    if (tl_proxy_poll) {
+        ar_poll_destroy(tl_proxy_poll);
+        tl_proxy_poll = NULL;
+    }
+}
+
+static long parse_cl_bounded(const unsigned char *buf, int header_end) {
+    for (int i = 0; i + 15 < header_end; i++) {
+        if ((i == 0 || buf[i - 1] == '\n') &&
+            (buf[i] == 'C' || buf[i] == 'c') &&
+            (buf[i + 1] == 'o' || buf[i + 1] == 'O') &&
+            strncasecmp((const char *)buf + i, "Content-Length:", 15) == 0) {
+            int p = i + 15;
+            while (p < header_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            if (p >= header_end || buf[p] < '0' || buf[p] > '9') return -1;
+            long val = 0;
+            while (p < header_end && buf[p] >= '0' && buf[p] <= '9') {
+                int d = buf[p] - '0';
+                if (val > (INT_MAX - d) / 10) return -1;
+                val = val * 10 + d;
+                p++;
+            }
+            while (p < header_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            if (p < header_end && buf[p] != '\r' && buf[p] != '\n') return -1;
+            return val;
+        }
+    }
+    return -1;
+}
+
 int arws_proxy_forward(const char *target_url,
                        const unsigned char *raw_req, int raw_len,
                        unsigned char *out_resp, int max_resp_len) {
+    if (!out_resp || max_resp_len <= 0 || (raw_len > 0 && !raw_req)) return -1;
     char host[256];
     int port;
 
@@ -79,12 +129,10 @@ int arws_proxy_forward(const char *target_url,
 
     int fd = ar_socket_create(1);
     if (fd < 0) {
-        alri_print(RED "[ARWS]" RST " proxy: socket create failed\n");
         return build_502_response(out_resp, max_resp_len);
     }
 
     if (ar_socket_connect(fd, host, (uint16_t)port) < 0) {
-        alri_print(RED "[ARWS]" RST " proxy: connect to %s:%d failed\n", host, port);
         ar_socket_close(fd);
         return build_502_response(out_resp, max_resp_len);
     }
@@ -95,7 +143,6 @@ int arws_proxy_forward(const char *target_url,
     while (sent < raw_len) {
         int n = ar_socket_send(fd, (const char*)raw_req + sent, raw_len - sent);
         if (n <= 0) {
-            alri_print(RED "[ARWS]" RST " proxy: send failed\n");
             ar_socket_close(fd);
             return build_502_response(out_resp, max_resp_len);
         }
@@ -106,13 +153,7 @@ int arws_proxy_forward(const char *target_url,
     int header_end = -1;
 
     while (total < max_resp_len) {
-        fd_set rfds;
-        struct timeval tv;
-        FD_ZERO(&rfds);
-        FD_SET(fd, &rfds);
-        tv.tv_sec = 3;
-        tv.tv_usec = 0;
-        int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+        int r = proxy_poll_read(fd, 3000);
         if (r <= 0) break;
 
         int n = ar_socket_recv(fd, out_resp + total, max_resp_len - total);
@@ -131,13 +172,9 @@ int arws_proxy_forward(const char *target_url,
 
         if (header_end >= 0) {
             int body_so_far = total - header_end;
-            const char *cl = strstr((const char *)out_resp, "Content-Length: ");
-            if (!cl) cl = strstr((const char *)out_resp, "content-length: ");
-            if (!cl) cl = strstr((const char *)out_resp, "Content-length: ");
-
-            if (cl && cl < (const char *)out_resp + header_end) {
-                int content_length = atoi(cl + 16);
-                if (body_so_far >= content_length) break;
+            long cl_val = parse_cl_bounded(out_resp, header_end);
+            if (cl_val >= 0) {
+                if (body_so_far >= (int)cl_val) break;
             } else {
                 break;
             }

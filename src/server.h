@@ -9,10 +9,32 @@
 #ifndef SERVER_H
 #define SERVER_H
 
+#include <stddef.h>
+#include <stdint.h>
+#include "aros_hal.h"
+
 typedef struct cJSON cJSON;
 
 #define MODE_INSECURE 0
 #define MODE_SECURE   1
+
+#define ARWS_MAX_WORKERS          64
+#define ARWS_CONNS_PER_WORKER     2048
+#define ARWS_HDR_BUF_SIZE         16384
+#define ARWS_KEEPALIVE_MAX_REQS   1000
+#define ARWS_KEEPALIVE_IDLE_MS    15000
+#define ARWS_HEADER_TIMEOUT_MS    5000
+
+typedef enum {
+    ARWS_CONN_FREE = 0,
+    ARWS_CONN_TLS_HANDSHAKE,
+    ARWS_CONN_READ_HEADERS,
+    ARWS_CONN_READ_BODY,
+    ARWS_CONN_UPSTREAM_WAIT,
+    ARWS_CONN_WRITE_IOV,
+    ARWS_CONN_WRITE_SENDFILE,
+    ARWS_CONN_CLOSING
+} ArwsConnState;
 
 typedef struct {
     const char *name;
@@ -50,7 +72,7 @@ typedef struct {
 
 typedef struct ClientConnection ClientConnection;
 typedef void (*RequestHandler)(ClientConnection *conn, HttpRequest *req);
-typedef void (*LoggerCallback)(const char *ip, const char *path, int status, const char *anon_id);
+typedef void (*LoggerCallback)(const char *ip, const char *path, int status, const char *trace_id);
 
 const char* get_header(HttpRequest *req, const char *header_name);
 const char* get_query_param(HttpRequest *req, const char *key);
@@ -69,7 +91,18 @@ cJSON* parse_json_body(HttpRequest *req);
 void server_send_json(ClientConnection *conn, int status, cJSON *json_obj);
 int  server_conn_read(ClientConnection *conn, void *buf, int num);
 int  server_conn_write(ClientConnection *conn, const void *buf, int num);
+int  server_conn_writev(ClientConnection *conn, const ar_iovec_t *iov, int iovcnt);
+int  server_conn_proto_write(ClientConnection *conn, const void *buf, size_t len);
+int  server_conn_proto_version(const ClientConnection *conn);
+int  server_conn_sendfile_slice(ClientConnection *conn, int memfd, uint64_t offset, size_t size,
+                                const char *preformatted_hdr, size_t hdr_len);
+void server_conn_set_keepalive(ClientConnection *conn, int enable);
+/* True when the connection may serve another request after this response:
+ * keep-alive enabled and the per-connection request budget is not exhausted. */
+int  server_conn_should_keepalive(const ClientConnection *conn);
+const char *server_conn_get_trace_id(const ClientConnection *conn);
 int  server_conn_get_fd(ClientConnection *conn);
 void server_conn_close(ClientConnection *conn);
+int  server_path_safe(const char *path);
 
 #endif

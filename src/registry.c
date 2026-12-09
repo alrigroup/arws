@@ -157,18 +157,24 @@ int arws_backend_send_request(int backend_id, const unsigned char *raw_req,
 static int read_http_response(int fd, unsigned char *buf, int maxlen) {
     int total = 0;
     int header_end = -1;
+    ArPoll *poll;
+
+    if (fd < 0 || buf == NULL || maxlen <= 0) return -1;
 
     ar_socket_set_recv_timeout(fd, 5000);
 
+    poll = ar_poll_create();
+    if (poll == NULL) return -1;
+    if (ar_poll_add(poll, fd, AR_EVENT_READ, NULL) != 0) {
+        ar_poll_destroy(poll);
+        return -1;
+    }
+
     while (total < maxlen) {
-        fd_set rfds;
-        struct timeval tv;
-        FD_ZERO(&rfds);
-        FD_SET(fd, &rfds);
-        tv.tv_sec = 5;
-        tv.tv_usec = 0;
-        int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+        ArPollEvent ev;
+        int r = ar_poll_wait(poll, &ev, 1, 5000);
         if (r <= 0) break;
+        if (!(ev.events & (AR_EVENT_READ | AR_EVENT_ERROR))) break;
 
         int n = ar_socket_recv(fd, buf + total, maxlen - total);
         if (n <= 0) break;
@@ -193,15 +199,22 @@ static int read_http_response(int fd, unsigned char *buf, int maxlen) {
             if (!cl) cl = strstr((const char *)buf, "Content-length: ");
 
             if (cl && cl < (const char *)buf + header_end) {
-                int content_length = atoi(cl + 16);
-                if (body_so_far >= content_length)
-                    return total;
+                char *endptr = NULL;
+                long content_length = strtol(cl + 16, &endptr, 10);
+                if (endptr == cl + 16 || content_length < 0 ||
+                    content_length > (long)maxlen) {
+                    break;
+                }
+                if (body_so_far >= (int)content_length)
+                    break;
             } else {
-                return total;
+                break;
             }
         }
     }
 
+    ar_poll_remove(poll, fd);
+    ar_poll_destroy(poll);
     return total;
 }
 
