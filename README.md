@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/alrigroup/.github/main/alrigroup.svg" width="120" />
+  <img src="https://cdn.alrigroup.com/alrigroup_full-h-white.png" width="120" />
 </p>
 
 <h1 align="center">ARWS</h1>
