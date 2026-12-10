@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="https://cdn.alrigroup.com/alrigroup_full-h-white.png" width="120" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.alrigroup.com/alrigroup_full-h-white.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.alrigroup.com/alrigroup_full-h-black.png">
+    <img alt="ALRI Group" src="https://cdn.alrigroup.com/alrigroup_full-h-white.png" width="120">
+  </picture>
 </p>
 
 <h1 align="center">ARWS</h1>
