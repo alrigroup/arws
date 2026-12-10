@@ -1,0 +1,2148 @@
+{
+  "schema_version": "1.1.0",
+  "metadata": {
+    "repository": "arws",
+    "title": "ARWS",
+    "division": "ALRI Development",
+    "team": "Core Infrastructure",
+    "version": "0.0.0",
+    "license": "ARGLP",
+    "status": "stable",
+    "updated_at": "2026-12-10T14:34:51.000Z",
+    "tags": [],
+    "lead": "alexsanderalri"
+  },
+  "executive_summary": "Technical documentation for ARWS.",
+  "chapters": [
+    {
+      "id": "arws-technical-reference-manual",
+      "order": 1,
+      "title": "ARWS — Technical Reference Manual",
+      "sections": [
+        {
+          "id": "overview",
+          "order": 1,
+          "title": "Overview",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "ALRI Web Services — High-Performance Reverse Proxy, Gateway & Load Balancer"
+            },
+            {
+              "type": "paragraph",
+              "text": "Version: 0.2.02 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "table-of-contents",
+          "order": 2,
+          "title": "Table of Contents",
+          "blocks": [
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "1. Overview & Ecosystem Placement",
+                "2. Architecture & Internal Request Pipeline",
+                "3. Configuration Reference",
+                "– 3.1 arws.cfg Keys",
+                "– 3.2 Environment Variables",
+                "– 3.3 Route & Override Syntax",
+                "– 3.4 Config Watchdog (Hot Reload)",
+                "4. Module Reference",
+                "– 4.1 Gateway Core (arws_gateway + arws_entry)",
+                "– 4.2 HTTP Server & Network Stack (server)",
+                "– 4.3 Reverse Proxy (arws_proxy)",
+                "– 4.4 Stream Proxy (arws_stream_proxy)",
+                "– 4.5 In-Memory Cache Engine (arws_cache)",
+                "– 4.6 Rate Limiting Engine (arws_ratelimit)",
+                "– 4.7 Session Manager (arws_session)",
+                "– 4.8 Upstream Load Balancer (arws_upstream)",
+                "– 4.9 Health Check Monitor (arws_health)",
+                "– 4.10 Router & Extended Router (router + router_ex)",
+                "– 4.11 Operational Modes & Config (modes + arws_config)",
+                "– 4.12 Dispatcher (dispatcher)",
+                "– 4.13 IPC Control Plane (ipc_pipe)",
+                "– 4.14 Legacy BEMF & API Plugin (bemf + api)",
+                "– 4.15 Utilities & HTTP Responses (arws_utils)",
+                "– 4.16 Modern Protocols — HTTP/2, HTTP/3, Early Hints (proto)",
+                "5. IPC Protocol Specification",
+                "6. Security Model",
+                "7. Operational Guide & CLI Reference",
+                "8. Build & Packaging"
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "1-overview-ecosystem-placement",
+          "order": 3,
+          "title": "1. Overview & Ecosystem Placement",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "ARWS (ALRI Web Services) is the Layer 7 HTTP/HTTPS reverse proxy, API gateway, and load balancer that sits at the front of the entire ALRIOS platform. Every inbound request from the public internet passes through ARWS before reaching any application, CDN, database API, or web engine application."
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Key Capabilities"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Capability",
+                "Specification"
+              ],
+              "rows": [
+                [
+                  "Max Concurrent Connections",
+                  "65,536 (MAX_CONN)"
+                ],
+                [
+                  "Worker Thread Pool",
+                  "512 threads (POOL_SIZE)"
+                ],
+                [
+                  "Job Queue Depth",
+                  "16,384 (QUEUE_SIZE)"
+                ],
+                [
+                  "Cache Shards",
+                  "16 lock-striped shards (CACHE_SHARDS)"
+                ],
+                [
+                  "Upstream Pools",
+                  "Up to 64 pools, 32 nodes per pool"
+                ],
+                [
+                  "Load Balancing Algorithms",
+                  "Smooth WRR, Least Connections, IP Hash, Round Robin"
+                ],
+                [
+                  "TLS Termination",
+                  "TLS 1.3 via OpenSSL"
+                ],
+                [
+                  "Rate Limiting",
+                  "IP-based token window + per-route custom rules"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Ecosystem Role"
+            },
+            {
+              "type": "code",
+              "language": "",
+              "code": "                    ┌──────────────────┐\n                    │  Client Browser  │\n                    └────────┬─────────┘\n                             │ HTTP (8080) / HTTPS (443)\n                    ┌────────▼─────────┐\n                    │      ARWS        │ ← You are here\n                    │ (Reverse Proxy)  │\n                    └───┬───┬───┬──────┘\n                        │   │   │ IPC (9500) + Upstream Pools\n              ┌─────────┘   │   └──────────┐\n              ▼             ▼              ▼\n          ┌───────┐   ┌──────────┐   ┌──────────┐\n          │ arwe  │   │  arcdn   │   │  ardb    │\n          │ .arweb│   │  static  │   │  PGWire  │\n          └───────┘   └──────────┘   └──────────┘"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "2-architecture-internal-request-pipeline",
+          "order": 4,
+          "title": "2. Architecture & Internal Request Pipeline",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Request Processing Flow"
+            },
+            {
+              "type": "code",
+              "language": "",
+              "code": " ┌──────────────────────────────────────────────────────────────────────────────┐\n │                          ARWS Internal Pipeline                             │\n │                                                                             │\n │  Client ──► Listener (ArPoll) ──► Accept ──► Thread Pool (512 workers)     │\n │                                                    │                        │\n │                                          ┌─────────▼──────────┐             │\n │                                          │  HTTP 1.1 Parser   │             │\n │                                          │  URL Decode (2x)   │             │\n │                                          │  Path Sanitization │             │\n │                                          │  Header Extraction │             │\n │                                          └─────────┬──────────┘             │\n │                                                    │                        │\n │                                          ┌─────────▼──────────┐             │\n │                                          │   Rate Limiter     │             │\n │                                          │  (IP + Route Rule) │             │\n │                                          └─────────┬──────────┘             │\n │                                                    │                        │\n │                                          ┌─────────▼──────────┐             │\n │                                          │ Effective Mode     │             │\n │                                          │ (prod/test/maint)  │             │\n │                                          │ Override by Route  │             │\n │                                          └─────────┬──────────┘             │\n │                                                    │                        │\n │                                          ┌─────────▼──────────┐             │\n │                                          │    Dispatcher      │             │\n │                                          └──┬──┬──┬──┬──┬─────┘             │\n │                                             │  │  │  │  │                   │\n │     ┌───────────────┐  ┌──────────┐  ┌──────┘  │  │  │  └──────┐           │\n │     │ Local Handler │  │ Redirect │  │ Upstream │  │  │ Stream  │           │\n │     │ (result=2)    │  │ (301/302)│  │ Pool LB  │  │  │ Proxy   │           │\n │     └───────────────┘  └──────────┘  └──────────┘  │  └─────────┘           │\n │                                                    │                        │\n │                                          ┌─────────▼──────────┐             │\n │                                          │   Cache Layer      │             │\n │                                          │  (16 shards LRU)   │             │\n │                                          └────────────────────┘             │\n └──────────────────────────────────────────────────────────────────────────────┘"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Concurrency Model"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "Event Loop: ArPoll (epoll on Linux / WSAPoll on Windows) monitors the listener socket for new connections with burst accept.",
+                "Thread Pool: 512 persistent worker threads consume jobs from a lock-free queue of 16,384 slots. Each worker processes one HTTP request to completion.",
+                "Socket I/O: Non-blocking sockets with O_NONBLOCK, TCP_NODELAY, SO_REUSEADDR, and configurable read timeouts (ARWS_READ_TIMEOUT_MS = 10000).",
+                "TLS: OpenSSL context initialized once; each accepted connection is wrapped with SSL_new() + SSL_accept(). A dedicated redirector thread on port 80 returns 301 Moved Permanently to HTTPS."
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "3-configuration-reference",
+          "order": 5,
+          "title": "3. Configuration Reference",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "3.1 arws.cfg Keys"
+            },
+            {
+              "type": "paragraph",
+              "text": "The configuration file is located at arcore/storage/arws/arws.cfg (resolved via resolve_config_path())."
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Key",
+                "Type",
+                "Default",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "mode",
+                  "string",
+                  "\"production\"",
+                  "Operating mode: production (HTTPS/443) or test (HTTP/8080)"
+                ],
+                [
+                  "port",
+                  "int",
+                  "443 (prod) / 8080 (test)",
+                  "Primary listen port"
+                ],
+                [
+                  "bind",
+                  "string",
+                  "\"0.0.0.0\" (prod) / \"127.0.0.1\" (test)",
+                  "Bind address"
+                ],
+                [
+                  "global_mode",
+                  "string",
+                  "\"production\"",
+                  "Global operational mode: production, test, or maintenance"
+                ],
+                [
+                  "maintenance_ips",
+                  "JSON array",
+                  "[]",
+                  "IPs allowed to bypass maintenance mode"
+                ],
+                [
+                  "cache_ttl",
+                  "int",
+                  "60",
+                  "Cache entry time-to-live in seconds"
+                ],
+                [
+                  "early_hints",
+                  "bool",
+                  "0",
+                  "Emit 103 Early Hints (ARWE engine preload) on HTTP/1.1 HTML routes"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "3.2 Environment Variables"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Variable",
+                "Type",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_MODE",
+                  "string",
+                  "Override mode from config (production or test)"
+                ],
+                [
+                  "ARWS_PORT",
+                  "int",
+                  "Override listen port"
+                ],
+                [
+                  "ARWS_TRUSTED_PROXY",
+                  "CIDR list",
+                  "Comma-separated trusted proxy CIDRs for X-Forwarded-For parsing"
+                ],
+                [
+                  "BEHIND_CLOUDFLARE",
+                  "1/0",
+                  "Enable CF-Connecting-IP header trust"
+                ],
+                [
+                  "TRUSTED_DOMAIN",
+                  "string",
+                  "Domain considered trusted for CORS and header forwarding"
+                ],
+                [
+                  "ARWS_STAY_ROOT",
+                  "1/0",
+                  "Prevent privilege drop after binding to port 443"
+                ],
+                [
+                  "SUDO_UID / SUDO_GID",
+                  "int",
+                  "Target UID/GID for privilege drop"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "3.3 Route & Override Syntax"
+            },
+            {
+              "type": "paragraph",
+              "text": "Routes and operational overrides are defined inline in arws.cfg using quoted strings:"
+            },
+            {
+              "type": "code",
+              "language": "ini",
+              "code": "# Operational mode override (per host/path)\n\"myapp.example.com/*\" = maintenance\n\"myapp.example.com/api/*\" = production no-cache\n\n# HTTP Reverse Proxy route\n\"myapp.example.com/api/*\" = \"http://127.0.0.1:3090\"\n\n# Stream Proxy route (WebSocket / SSE / Chunked)\n\"myapp.example.com/ws/*\" = stream \"http://127.0.0.1:3091\""
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "3.4 Config Watchdog (Hot Reload)"
+            },
+            {
+              "type": "paragraph",
+              "text": "A background thread (config_watchdog_loop) polls the arws.cfg file mtime every 2,000ms (CONFIG_POLL_MS). If modified, the file is re-parsed and all routes, overrides, and settings are reloaded without downtime."
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "4-module-reference",
+          "order": 6,
+          "title": "4. Module Reference",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.1 Gateway Core"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_entry.c, arws_gateway.c, arws_gateway.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Entry point for the ARWS service. Initializes all subsystems, starts the HTTP server, manages the IPC admin port (9500), and handles backend registration/routing."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Structs"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef struct {\n    int id;                    // Backend identifier\n    int fd;                    // Socket file descriptor (IPC pipe)\n    int pid;                   // Backend process PID\n    char name[64];             // Backend name (e.g., \"arcdn\")\n    int registered;            // 1 = active, 0 = inactive\n} ArwsBackend;\n\ntypedef struct {\n    char prefix[256];          // URL prefix (e.g., \"/api/*\")\n    char method[16];           // HTTP method filter (\"GET\", \"*\")\n    char host[256];            // Virtual host domain\n    char mode[16];             // Operational mode for this route\n    int backend_id;            // Associated backend ID\n    int use_handler;           // 1 = local handler function\n    int use_stream;            // 1 = stream proxy mode\n    int use_redirect;          // 1 = HTTP redirect\n    char proxy_target[256];    // Upstream URL for proxy\n    char redirect_target[256]; // Redirect destination URL\n    RequestHandler handler;    // Function pointer for local handlers\n} ArwsRoute;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int arws_init(void)",
+                  "Initialize all subsystems (cache, rate limiter, sessions, upstream pools, config)"
+                ],
+                [
+                  "int arws_start(int port, int mode)",
+                  "Start the HTTP/TLS server on port with mode (0=insecure, 1=secure)"
+                ],
+                [
+                  "void arws_stop(void)",
+                  "Graceful shutdown: stop health checks, config watchdog, server"
+                ],
+                [
+                  "void arws_entry(int ipc_fd)",
+                  "Main entry point called by arcore when loading the shared library"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_ADMIN_PORT",
+                  "9500",
+                  "IPC control channel port"
+                ],
+                [
+                  "ARWS_MAX_BACKENDS",
+                  "64",
+                  "Maximum registered IPC backends"
+                ],
+                [
+                  "ARWS_MAX_ROUTES",
+                  "512",
+                  "Maximum registered routes"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.2 HTTP Server & Network Stack"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: server.c, server.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Core TCP/TLS server with non-blocking I/O, ArPoll event loop, thread pool, HTTP 1.1 parser, trusted proxy resolution, and response utilities."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Structs"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef struct {\n    const char *name;\n    const char *value;\n} HttpHeader;\n\ntypedef struct {\n    const char *key;\n    const char *value;\n} PathParam;\n\ntypedef struct {\n    const char *key;\n    const char *value;\n} QueryParam;\n\ntypedef struct {\n    char *method;              // \"GET\", \"POST\", etc.\n    char *path;                // Decoded URL path\n    char *query_params;        // Raw query string\n    char *cookies;             // Cookie header value\n    char *body;                // Request body (POST/PUT)\n    HttpHeader headers[100];   // Parsed headers (max 100)\n    int header_count;\n    PathParam path_params[20]; // Route parameters\n    int path_param_count;\n    QueryParam parsed_query[50]; // Parsed query params\n    int query_count;\n    cJSON *json_doc;           // Parsed JSON body (if Content-Type: application/json)\n    int body_length_in_buffer;\n} HttpRequest;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int server_start(int port, int mode, RequestHandler handler)",
+                  "Start TCP listener on port, dispatch requests to handler"
+                ],
+                [
+                  "void server_stop(void)",
+                  "Signal all workers to terminate and close listener"
+                ],
+                [
+                  "void server_send_response(ClientConnection *conn, int status, const char *content_type, const char *body, int body_len)",
+                  "Send full HTTP response with headers"
+                ],
+                [
+                  "void server_add_header(ClientConnection *conn, const char *name, const char *value)",
+                  "Append custom response header"
+                ],
+                [
+                  "void server_redirect(ClientConnection *conn, int status, const char *url)",
+                  "Send 301/302 redirect response"
+                ],
+                [
+                  "const char* server_get_client_ip(ClientConnection *conn)",
+                  "Get resolved client IP (supports trusted proxy chain)"
+                ],
+                [
+                  "void server_serve_file(ClientConnection *conn, const char *path, const char *mime)",
+                  "Serve file from disk with zero-copy sendfile"
+                ],
+                [
+                  "void server_send_404(ClientConnection *conn)",
+                  "Send standard 404 response"
+                ],
+                [
+                  "cJSON* parse_json_body(HttpRequest *req)",
+                  "Parse request body as JSON"
+                ],
+                [
+                  "void server_send_json(ClientConnection *conn, int status, cJSON *json)",
+                  "Serialize and send JSON response"
+                ],
+                [
+                  "const char* get_header(HttpRequest *req, const char *name)",
+                  "Lookup request header by name (case-insensitive)"
+                ],
+                [
+                  "const char* get_path_param(HttpRequest *req, const char *name)",
+                  "Lookup route path parameter"
+                ],
+                [
+                  "const char* get_query_param(HttpRequest *req, const char *name)",
+                  "Lookup query string parameter"
+                ],
+                [
+                  "void server_set_bind_address(const char *addr)",
+                  "Set server bind address before start"
+                ],
+                [
+                  "void server_set_logger(void (*fn)(const char *, ...))",
+                  "Set custom logger function"
+                ],
+                [
+                  "int server_path_safe(const char *path)",
+                  "Validate path against traversal attacks (returns 0 if unsafe)"
+                ],
+                [
+                  "int server_conn_should_keepalive(const ClientConnection *conn)",
+                  "True if the connection may serve another request (keep-alive on and reqs_served + 1 < ARWS_KEEPALIVE_MAX_REQS); used by responses and the reverse proxy to emit Connection: close on the budgeted last request"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "MAX_CONN",
+                  "65536",
+                  "Maximum concurrent TCP connections"
+                ],
+                [
+                  "MAX_POLL_EVENTS",
+                  "1024",
+                  "Maximum events per ArPoll cycle"
+                ],
+                [
+                  "ARWS_READ_TIMEOUT_MS",
+                  "10000",
+                  "Socket read timeout (10 seconds)"
+                ],
+                [
+                  "MAX_CONNECTIONS",
+                  "65536",
+                  "Connection ceiling (503 at saturation)"
+                ],
+                [
+                  "POOL_SIZE",
+                  "512",
+                  "Worker threads in the pool"
+                ],
+                [
+                  "QUEUE_SIZE",
+                  "16384",
+                  "Job queue depth"
+                ],
+                [
+                  "ARWS_MAX_TRUSTED_PROXIES",
+                  "32",
+                  "Maximum trusted proxy CIDR entries"
+                ],
+                [
+                  "ARWS_KEEPALIVE_MAX_REQS",
+                  "1000",
+                  "Requests served per connection before the server advertises Connection: close"
+                ],
+                [
+                  "MODE_INSECURE",
+                  "0",
+                  "HTTP mode"
+                ],
+                [
+                  "MODE_SECURE",
+                  "1",
+                  "HTTPS mode (TLS termination)"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.3 Reverse Proxy"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_proxy.c, arws_proxy.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Forward HTTP requests to upstream backends, receive the full response, and return it to the client. Used for traditional HTTP reverse proxy with buffered responses."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int arws_proxy_init(void)",
+                  "Initialize connection pool for reuse"
+                ],
+                [
+                  "int arws_proxy_forward(const char *target_url, const unsigned char *raw_req, int raw_len, unsigned char *out_resp, int max_resp_len)",
+                  "Forward raw HTTP request to target_url, store response in out_resp. Returns response length or -1 on error"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_PROXY_TIMEOUT_MS",
+                  "10000",
+                  "Upstream connection timeout (10s)"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.4 Stream Proxy"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_stream_proxy.c, arws_stream_proxy.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Bidirectional stream proxy for WebSocket, Server-Sent Events (SSE), and HTTP chunked transfer. Unlike the buffered proxy, this pipes data in both directions simultaneously."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int arws_stream_proxy_forward(ClientConnection *conn, HttpRequest *req, const char *target_url)",
+                  "Establish bidirectional stream between client and upstream. Returns 0 on success"
+                ],
+                [
+                  "int arws_build_http_request(ClientConnection *conn, HttpRequest *req, unsigned char *buf, int bufsize)",
+                  "Serialize the original HTTP request into a raw buffer for upstream forwarding"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_STREAM_BUF_SIZE",
+                  "65536",
+                  "I/O buffer size for stream piping (64 KiB)"
+                ],
+                [
+                  "ARWS_STREAM_TIMEOUT_MS",
+                  "30000",
+                  "Stream idle timeout (30 seconds)"
+                ]
+              ]
+            },
+            {
+              "type": "paragraph",
+              "text": "Connection semantics: the upstream socket is pooled thread-locally independently of the client connection. When the client has reached ARWS_KEEPALIVE_MAX_REQS (or the upstream forces close / the body is EOF-delimited), the forwarded response header is rewritten to Connection: close while the upstream socket is still returned to the pool for the next request."
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.5 In-Memory Cache Engine"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_cache.c, arws_cache.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: 16-shard lock-striped in-memory LRU cache for full HTTP responses. Each shard has its own mutex, enabling concurrent access without global lock contention."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void arws_cache_init(void)",
+                  "Initialize all 16 shards with empty hash tables"
+                ],
+                [
+                  "void arws_cache_set_ttl(int seconds)",
+                  "Set the global cache TTL"
+                ],
+                [
+                  "int arws_cache_get_ttl(void)",
+                  "Get current TTL value"
+                ],
+                [
+                  "int arws_cache_get(const char *key, unsigned char **out_data, int *out_len)",
+                  "Lookup cache entry by key. Returns 1 if found (copies data to out_data), 0 if miss"
+                ],
+                [
+                  "int arws_cache_set(const char *key, const unsigned char *data, int len)",
+                  "Store response in cache. Evicts LRU entry if shard is full"
+                ],
+                [
+                  "void arws_cache_clear(void)",
+                  "Flush all 16 shards immediately"
+                ],
+                [
+                  "void arws_cache_cleanup(void)",
+                  "Remove expired entries from all shards"
+                ],
+                [
+                  "void arws_cache_make_key(char *out, int out_size, const char *method, const char *host, const char *path, const char *query)",
+                  "Generate deterministic cache key from request components"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "CACHE_SHARDS",
+                  "16",
+                  "Number of independent cache partitions"
+                ],
+                [
+                  "ARWS_CACHE_MAX_ENTRIES",
+                  "256",
+                  "Maximum entries per shard"
+                ],
+                [
+                  "ARWS_CACHE_DEFAULT_TTL",
+                  "60",
+                  "Default entry lifetime in seconds"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.6 Rate Limiting Engine"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_ratelimit.c, arws_ratelimit.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Multi-tier rate limiting with IP-based token windows and per-route custom rules. Supports temporary IP blacklisting."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void arws_ratelimit_init(void)",
+                  "Initialize rate limiting state"
+                ],
+                [
+                  "void arws_ratelimit_set_rule(const char *host, const char *path_pattern, int max_req, int window_sec)",
+                  "Define a custom rate limit rule for a specific host/path pattern"
+                ],
+                [
+                  "int arws_ratelimit_check(const char *ip, const char *host, const char *path)",
+                  "Check if request from ip to host/path is within rate limit. Returns 0 = allowed, 1 = rate limited (429)"
+                ],
+                [
+                  "int arws_ratelimit_check_ip(const char *ip)",
+                  "Check global IP-only rate limit (no route context)"
+                ],
+                [
+                  "void arws_ratelimit_block_ip(const char *ip, int seconds)",
+                  "Temporarily blacklist an IP for seconds"
+                ],
+                [
+                  "int arws_ratelimit_is_blocked(const char *ip)",
+                  "Check if IP is currently blacklisted. Returns 1 if blocked"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_RL_MAX_IPS",
+                  "2000",
+                  "Maximum tracked IPs"
+                ],
+                [
+                  "ARWS_RL_MAX_RULES",
+                  "64",
+                  "Maximum custom rules"
+                ],
+                [
+                  "ARWS_RL_DEFAULT_MAX",
+                  "5000",
+                  "Default: 5000 requests per window"
+                ],
+                [
+                  "ARWS_RL_DEFAULT_WINDOW",
+                  "60",
+                  "Default window: 60 seconds"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.7 Session Manager"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_session.c, arws_session.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: In-memory session storage with CSPRNG token generation (OpenSSL RAND_bytes), IP binding, constant-time token comparison (anti timing-attack), and automatic expiration."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Structs"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef struct {\n    char token[128];       // CSPRNG hex token (256-bit)\n    char user[64];         // Associated username\n    char ip[64];           // Bound client IP\n    int role;              // Role level (0=user, 1=admin, etc.)\n    uint64_t created_at;   // Creation timestamp (ms)\n    uint64_t expires_at;   // Expiration timestamp (ms)\n    int valid;             // 1 = active, 0 = destroyed\n} ArwsSession;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void arws_session_init(void)",
+                  "Initialize session storage"
+                ],
+                [
+                  "ArwsSession* arws_session_create(const char *user, const char *ip, int role, int ttl_seconds)",
+                  "Create new session with CSPRNG token. Returns session pointer"
+                ],
+                [
+                  "ArwsSession* arws_session_verify(const char *token, const char *ip)",
+                  "Verify token with constant-time compare + IP match. Returns session or NULL"
+                ],
+                [
+                  "int arws_session_destroy(const char *token)",
+                  "Invalidate session by token"
+                ],
+                [
+                  "void arws_session_cleanup(void)",
+                  "Remove all expired sessions"
+                ],
+                [
+                  "void arws_session_generate_token(char *buf, int len)",
+                  "Generate cryptographically secure random hex token"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_MAX_SESSIONS",
+                  "1024",
+                  "Maximum concurrent sessions"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.8 Upstream Load Balancer"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_upstream.c, arws_upstream.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Multi-pool Layer 7 load balancer with 4 distribution algorithms, backup/contingency nodes, passive circuit breaker, and graceful draining."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Enums"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef enum {\n    ARWS_LB_ROUND_ROBIN,           // Simple round-robin\n    ARWS_LB_WEIGHTED_ROUND_ROBIN,  // Smooth WRR (Nginx-grade)\n    ARWS_LB_LEAST_CONN,            // Least active connections\n    ARWS_LB_IP_HASH                // Consistent hashing by client IP\n} ArwsLbAlgo;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Structs"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef struct {\n    char id[64];              // Node identifier (e.g., \"srv-01\")\n    char host[128];           // IP or hostname\n    int port;                 // TCP port\n    int weight;               // Configured weight (1..100)\n    int effective_weight;     // Dynamic weight for Smooth WRR\n    int current_weight;       // Accumulated weight for selection\n    int active_conns;         // Current active connections\n    int is_alive;             // 1 = Healthy (UP), 0 = Down\n    int is_backup;            // 1 = Contingency node\n    int is_draining;          // 1 = Draining (no new connections)\n    int fail_count;           // Consecutive failures (for circuit breaker)\n    int pass_count;           // Consecutive successes (for recovery)\n    uint64_t last_check_ms;   // Last health check timestamp\n} ArwsBackendNode;\n\ntypedef struct {\n    char name[64];                              // Pool name (e.g., \"api_auth\")\n    ArwsBackendNode nodes[ARWS_MAX_NODES_PER_POOL]; // Node array\n    int node_count;                             // Active nodes in pool\n    ArwsLbAlgo algo;                            // Selection algorithm\n    int rr_index;                               // Round-robin cursor\n    ar_mutex_t lock;                            // Pool-level mutex\n    int health_interval_ms;                     // Health check interval\n    int health_timeout_ms;                      // Health probe timeout\n    int health_fall;                            // Failures before DOWN\n    int health_rise;                            // Successes before UP\n} ArwsUpstreamPool;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void arws_upstream_init(void)",
+                  "Initialize global pool registry"
+                ],
+                [
+                  "void arws_upstream_cleanup(void)",
+                  "Destroy all pools and free resources"
+                ],
+                [
+                  "int arws_upstream_create_pool(const char *name, ArwsLbAlgo algo)",
+                  "Create a new upstream pool with the given algorithm"
+                ],
+                [
+                  "void arws_upstream_set_health_params(ArwsUpstreamPool *pool, int interval_ms, int timeout_ms, int fall, int rise)",
+                  "Configure health check parameters for a pool"
+                ],
+                [
+                  "int arws_upstream_add_node(const char *pool_name, const char *host, int port, int weight, int is_backup)",
+                  "Add a backend node to a pool"
+                ],
+                [
+                  "int arws_upstream_remove_node(const char *pool_name, const char *host, int port)",
+                  "Remove a node from a pool"
+                ],
+                [
+                  "int arws_upstream_set_node_drain(const char *pool_name, const char *host, int port, int drain)",
+                  "Set drain mode (1=drain, 0=undrain)"
+                ],
+                [
+                  "ArwsBackendNode* arws_upstream_select(const char *pool_name, const char *client_ip)",
+                  "Select a backend node using the pool's algorithm"
+                ],
+                [
+                  "void arws_upstream_release(const char *pool_name, ArwsBackendNode *node)",
+                  "Release a node (decrement active_conns)"
+                ],
+                [
+                  "ArwsUpstreamPool* arws_upstream_get_pool(const char *name)",
+                  "Lookup pool by name"
+                ],
+                [
+                  "int arws_upstream_get_all_pools(ArwsUpstreamPool **out, int max)",
+                  "Get array of all pools"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "ARWS_MAX_NODES_PER_POOL",
+                  "32",
+                  "Maximum nodes per upstream pool"
+                ],
+                [
+                  "ARWS_MAX_POOLS",
+                  "64",
+                  "Maximum upstream pools"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.9 Health Check Monitor"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_health.c, arws_health.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Asynchronous background thread that continuously probes all upstream nodes with non-blocking TCP connections. Uses configurable fall/rise thresholds to transition nodes between UP and DOWN states."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int arws_health_start(void)",
+                  "Start the health monitoring thread. Returns 0 on success"
+                ],
+                [
+                  "void arws_health_stop(void)",
+                  "Signal the monitoring thread to stop and join"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Internal Functions (static)"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Function",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "health_check_worker(void *arg)",
+                  "Main loop: iterates all pools/nodes, calls probe_tcp_node, updates is_alive based on fall/rise"
+                ],
+                [
+                  "probe_tcp_node(const char *host, int port, int timeout_ms)",
+                  "Non-blocking TCP connect with select() timeout. Returns 1=reachable, 0=failed"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.10 Router & Extended Router"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: router.c, router.h, router_ex.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Two-tier routing system. router.c provides the basic hash-table router for local handlers. router_ex.c provides the extended router supporting proxy routes, stream routes, redirect routes, wildcard matching (/*), host-based virtual routing, and priority ordering by path specificity."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions (router.c)"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void add_route(const char *path, const char *method, const char *domain, RequestHandler handler)",
+                  "Register a local handler for path/method/domain"
+                ],
+                [
+                  "void router_dispatch(ClientConnection *conn, HttpRequest *req)",
+                  "Dispatch incoming request to the best matching handler"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions (router_ex.c)"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void arws_route_init(void)",
+                  "Initialize extended route table"
+                ],
+                [
+                  "int arws_add_route(const char *host, const char *path, const char *method, int backend_id, const char *mode)",
+                  "Register a backend route"
+                ],
+                [
+                  "int arws_add_proxy_route(const char *host, const char *path, const char *target_url)",
+                  "Register a reverse proxy route"
+                ],
+                [
+                  "int arws_add_stream_route(const char *host, const char *path, const char *target_url)",
+                  "Register a stream proxy route"
+                ],
+                [
+                  "int arws_add_redirect_route(const char *host, const char *path, const char *target_url)",
+                  "Register a redirect route"
+                ],
+                [
+                  "int arws_add_handler(const char *host, const char *path, const char *method, RequestHandler handler)",
+                  "Register a local function handler"
+                ],
+                [
+                  "int arws_remove_route(const char *host, const char *path, const char *method)",
+                  "Remove a specific route"
+                ],
+                [
+                  "int arws_remove_routes_by_backend(int backend_id)",
+                  "Remove all routes associated with a backend"
+                ],
+                [
+                  "ArwsRoute* arws_route_match(const char *host, const char *path, const char *method)",
+                  "Find best matching route (prefers exact path > wildcard, specific host > wildcard host)"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.11 Operational Modes & Config"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: modes.c, modes.h, arws_config.c, arws_config.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Operational mode engine (production / test / maintenance) with per-route overrides, maintenance IP whitelist, hot-reload config watchdog, and proxy/stream route management."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Enums"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef enum {\n    ARWS_MODE_TEST       = 0,\n    ARWS_MODE_PRODUCTION = 1\n} ArwsMode;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions (arws_config)"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int arws_config_load(const char *path)",
+                  "Load and parse arws.cfg"
+                ],
+                [
+                  "const char* arws_config_get_path(void)",
+                  "Get resolved config file path"
+                ],
+                [
+                  "int arws_config_reload_from_disk(void)",
+                  "Hot-reload config without downtime"
+                ],
+                [
+                  "void arws_config_watchdog_stop(void)",
+                  "Stop the file watcher thread"
+                ],
+                [
+                  "const char* arws_config_get_effective_mode(const char *host, const char *path, const char *client_ip)",
+                  "Resolve effective mode (considers overrides, maintenance IPs, global mode)"
+                ],
+                [
+                  "int arws_config_is_maintenance_ip(const char *client_ip)",
+                  "Check if IP is whitelisted for maintenance bypass"
+                ],
+                [
+                  "int arws_config_add_override(const char *host, const char *path, const char *mode)",
+                  "Add mode override for host/path"
+                ],
+                [
+                  "int arws_config_remove_override(const char *host, const char *path)",
+                  "Remove mode override"
+                ],
+                [
+                  "int arws_config_set_global(const char *mode)",
+                  "Set global operational mode"
+                ],
+                [
+                  "const char* arws_config_get_global_mode(void)",
+                  "Get current global mode string"
+                ],
+                [
+                  "int arws_config_get_cache_ttl(void)",
+                  "Get configured cache TTL"
+                ],
+                [
+                  "int arws_config_set_cache_ttl(int seconds)",
+                  "Set cache TTL"
+                ],
+                [
+                  "int arws_config_is_no_cache(const char *host, const char *path)",
+                  "Check if route has no-cache flag"
+                ],
+                [
+                  "int arws_config_add_proxy_route(const char *host, const char *path, const char *target_url)",
+                  "Register proxy route from config"
+                ],
+                [
+                  "int arws_config_add_stream_route(const char *host, const char *path, const char *target_url)",
+                  "Register stream route from config"
+                ],
+                [
+                  "int arws_config_dump_routes(char *out, int size)",
+                  "Dump all registered routes to string buffer"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions (modes)"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "void modes_init(void)",
+                  "Initialize mode engine"
+                ],
+                [
+                  "const char* modes_get_effective(const char *host, const char *path)",
+                  "Get effective mode for host/path"
+                ],
+                [
+                  "int modes_set_global(const char *mode)",
+                  "Set global mode"
+                ],
+                [
+                  "const char* modes_get_global(void)",
+                  "Get global mode string"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Constants"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "MAX_OVERRIDES",
+                  "128",
+                  "Maximum per-route mode overrides"
+                ],
+                [
+                  "MAX_MAINTENANCE_IPS",
+                  "32",
+                  "Maximum maintenance whitelist IPs"
+                ],
+                [
+                  "CONFIG_POLL_MS",
+                  "2000",
+                  "Config file poll interval (2 seconds)"
+                ],
+                [
+                  "MAX_LINE",
+                  "512",
+                  "Maximum line length in config file"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.12 Dispatcher"
+            },
+            {
+              "type": "paragraph",
+              "text": "File: dispatcher.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Central request dispatcher that routes incoming requests to the appropriate handler based on route matching results. Handles cache lookup/store, upstream pool selection, stream proxy forwarding, redirects, and local handler execution."
+            },
+            {
+              "type": "paragraph",
+              "text": "The dispatcher returns an integer result code:"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "0: Request handled via IPC/proxy/upstream",
+                "1: HTTP Redirect (301/302)",
+                "2: Local handler function executed"
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.13 IPC Control Plane"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: ipc/ipc_pipe.c, ipc/ipc.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Binary framing protocol for inter-process communication between ARWS and arcore/applications. Used for service registration, route injection, health queries, cache management, and backend query routing."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Structs"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef struct {\n    int type;              // Message type (opcode)\n    int length;            // Payload length in bytes\n    unsigned char *data;   // Payload buffer (heap-allocated)\n} IpcFrame;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int ipc_send_frame(int fd, int type, const unsigned char *data, int length)",
+                  "Send a framed IPC message: [4B length BE][1B type][payload]"
+                ],
+                [
+                  "int ipc_recv_frame(int fd, IpcFrame *frame)",
+                  "Receive and decode an IPC frame"
+                ],
+                [
+                  "void ipc_free_frame(IpcFrame *frame)",
+                  "Free heap-allocated frame payload"
+                ],
+                [
+                  "int ipc_send_raw(int fd, const unsigned char *data, int length)",
+                  "Send raw bytes (no framing)"
+                ],
+                [
+                  "int ipc_recv_raw(int fd, unsigned char *buf, int maxlen)",
+                  "Receive raw bytes (no framing)"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Opcodes"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Opcode",
+                "Constant",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "1",
+                  "IPC_REGISTER",
+                  "Register a backend and its routes"
+                ],
+                [
+                  "2",
+                  "IPC_UNREGISTER",
+                  "Unregister a backend"
+                ],
+                [
+                  "3",
+                  "IPC_REQUEST",
+                  "Forward a request to a backend"
+                ],
+                [
+                  "4",
+                  "IPC_RESPONSE",
+                  "Response from a backend"
+                ],
+                [
+                  "5",
+                  "IPC_HEARTBEAT",
+                  "Keep-alive ping"
+                ],
+                [
+                  "6",
+                  "IPC_ACK",
+                  "Acknowledge receipt"
+                ],
+                [
+                  "7",
+                  "IPC_ERROR",
+                  "Error response"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.14 Legacy BEMF & API Plugin"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: bemf.c, bemf.h, api.c, api.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Legacy embedded web server module for static pages and internal administrative APIs."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int bemf_entry(void)",
+                  "Initialize and start the BEMF webserver"
+                ],
+                [
+                  "void api_plugin_init(void)",
+                  "Initialize the API plugin route table"
+                ],
+                [
+                  "void api_plugin_handler(ClientConnection *conn, HttpRequest *req)",
+                  "Dispatch request to API plugin handler"
+                ],
+                [
+                  "void api_add_route(const char *path, const char *method, RouteHandler handler)",
+                  "Register an API route handler"
+                ],
+                [
+                  "void send_page(ClientConnection *conn, const char *folder_name, const char *request_path)",
+                  "Serve static page from disk"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.15 Utilities & HTTP Responses"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: arws_utils.c, arws_utils.h"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Standardized HTTP response helpers and utility functions."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Response Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Function",
+                "Status Code",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "arws_sendpage(conn, html)",
+                  "200",
+                  "Send raw HTML page"
+                ],
+                [
+                  "arws_send_200(conn, body)",
+                  "200",
+                  "Send 200 OK with body"
+                ],
+                [
+                  "arws_send_201(conn, body)",
+                  "201",
+                  "Send 201 Created"
+                ],
+                [
+                  "arws_send_204(conn)",
+                  "204",
+                  "Send 204 No Content"
+                ],
+                [
+                  "arws_send_301(conn, url)",
+                  "301",
+                  "Permanent redirect"
+                ],
+                [
+                  "arws_send_302(conn, url)",
+                  "302",
+                  "Temporary redirect"
+                ],
+                [
+                  "arws_send_400(conn, msg)",
+                  "400",
+                  "Bad Request"
+                ],
+                [
+                  "arws_send_401(conn, msg)",
+                  "401",
+                  "Unauthorized"
+                ],
+                [
+                  "arws_send_403(conn, msg)",
+                  "403",
+                  "Forbidden"
+                ],
+                [
+                  "arws_send_404(conn)",
+                  "404",
+                  "Not Found (embedded HTML template)"
+                ],
+                [
+                  "arws_send_429(conn, msg)",
+                  "429",
+                  "Too Many Requests"
+                ],
+                [
+                  "arws_send_500(conn, msg)",
+                  "500",
+                  "Internal Server Error"
+                ],
+                [
+                  "arws_send_501(conn, msg)",
+                  "501",
+                  "Not Implemented"
+                ],
+                [
+                  "arws_send_502(conn, msg)",
+                  "502",
+                  "Bad Gateway"
+                ],
+                [
+                  "arws_send_503(conn, msg)",
+                  "503",
+                  "Service Unavailable"
+                ],
+                [
+                  "arws_send_maintenance(conn)",
+                  "503",
+                  "Maintenance page (embedded HTML)"
+                ],
+                [
+                  "arws_send_json(conn, status, json)",
+                  "any",
+                  "Send JSON response with proper Content-Type"
+                ],
+                [
+                  "arws_send_error(conn, status, msg)",
+                  "any",
+                  "Send JSON error: {\"error\": \"msg\"}"
+                ],
+                [
+                  "arws_serve_file(conn, path, type)",
+                  "200",
+                  "Serve file from disk"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "4.16 Modern Protocols — HTTP/2, HTTP/3, Early Hints"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: src/proto/arws_proto.h, arws_proto.c, arws_h2.c, arws_h3.c, arws_early_hints.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: SPEC-07 protocol layer. A pluggable driver normalizes HTTP/2 and HTTP/3 requests into the canonical HTTP/1.1 pipeline (headers + body), so routing, rate limiting, cache and memfd dispatch are reused unchanged. The HTTP/1.1 response produced by the pipeline is captured per connection and re-framed by the protocol driver."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "SPEC-07 limits (arws_proto.h)"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Constant",
+                "Value",
+                "Meaning"
+              ],
+              "rows": [
+                [
+                  "ARWS_H2_MAX_CONCURRENT_STREAMS",
+                  "100",
+                  "Advertised SETTINGS limit"
+                ],
+                [
+                  "ARWS_H2_MAX_HEADER_LIST_SIZE",
+                  "32768",
+                  "Maximum header list"
+                ],
+                [
+                  "ARWS_H2_MAX_RST_PER_SEC",
+                  "50",
+                  "Rapid Reset threshold (CVE-2023-44487)"
+                ],
+                [
+                  "ARWS_H3_MAX_AMPLIFICATION",
+                  "3",
+                  "QUIC anti-amplification factor (RFC 9000)"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "HTTP/2 (arws_h2.c)"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "nghttp2 session with memory callbacks fed by the worker ArPoll.",
+                "arws_h2_session_new/free/read/write/want_write/is_closed.",
+                "Each request is converted to a synthetic HTTP/1.1 request (h2_build_synthetic), dispatched by arws_dispatch, and the captured HTTP/1.1 response is converted to HEADERS/DATA frames.",
+                "HEAD sends real content-length with no DATA.",
+                "More than 50 stream resets with a non-NO_ERROR code in one second emits GOAWAY with NGHTTP2_ENHANCE_YOUR_CALM.",
+                "ALPN h2 is advertised on the TLS listener."
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "HTTP/3 (arws_h3.c)"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "QUIC transport via ngtcp2 + nghttp3, TLS 1.3 via libngtcp2_crypto_ossl.",
+                "One UDP socket per worker (SO_REUSEPORT), owned by the ArPoll loop; timers drive loss detection/PTO.",
+                "Datagram I/O is batched with recvmmsg/sendmmsg (8 messages per call) on the non-blocking socket.",
+                "Connection lookup by remote 4-tuple; streams are dispatched outside nghttp3 callbacks.",
+                "Stateless Retry (RFC 9000 §8.1.2): a tokenless Initial never allocates a connection; the server answers with a Retry packet. The rotating HMAC-SHA256 token binds the client address, the original DCID and the Retry SCID, and the token-bearing Initial restores original_destination_connection_id + retry_source_connection_id (§7.3). Invalid/expired tokens get a fresh Retry.",
+                "Hard sent <= 3 * received anti-amplification rule before every datagram.",
+                "ALPN h3 is negotiated inside the QUIC TLS context."
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "103 Early Hints (arws_early_hints.c)"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "arws_early_hints_build() serializes HTTP/1.1 103 Early Hints + Link: values, rejecting CRLF/overflow.",
+                "arws_early_hints_send() is a no-op unless the connection is HTTP/1.1 (raw 103 must never leak into h2/h3 framing).",
+                "Enabled by early_hints=1; emitted by the dispatcher for ARWE HTML routes."
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Body handling"
+            },
+            {
+              "type": "paragraph",
+              "text": "Framed protocols deliver length-delimited bodies. Before dispatch, proto_dispatch_captured() copies the body into a slot-owned NUL-terminated buffer (heap_body) because the HTTP/1.1 pipeline and application handlers treat req->body as a C string. Oversized bodies are rejected with 413 Payload Too Large (same 16 KiB pipeline limit as HTTP/1.1)."
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "5-ipc-protocol-specification",
+          "order": 7,
+          "title": "5. IPC Protocol Specification",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Frame Layout"
+            },
+            {
+              "type": "code",
+              "language": "",
+              "code": "┌───────────────────┬─────────────────┬──────────────────────────┐\n│ 4 Bytes           │ 1 Byte          │ N Bytes                  │\n│ Payload Length     │ Message Type    │ Payload                  │\n│ (Big-Endian u32)  │ (Opcode)        │ (JSON / String / Binary) │\n└───────────────────┴─────────────────┴──────────────────────────┘"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Admin Commands via Port 9500"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Command",
+                "Payload",
+                "Response"
+              ],
+              "rows": [
+                [
+                  "ping",
+                  "(none)",
+                  "pong"
+                ],
+                [
+                  "status",
+                  "(none)",
+                  "JSON with mode, port, bind, global_mode"
+                ],
+                [
+                  "routes",
+                  "(none)",
+                  "Formatted dump of all registered routes"
+                ],
+                [
+                  "cfg reload",
+                  "(none)",
+                  "Reloads arws.cfg from disk"
+                ],
+                [
+                  "production / test / maintenance",
+                  "(none)",
+                  "Sets global operational mode"
+                ],
+                [
+                  "<mode> <host> [path]",
+                  "mode + host + optional path",
+                  "Sets per-route mode override"
+                ],
+                [
+                  "upstream list",
+                  "(none)",
+                  "Lists all pools with nodes, weights, health, conns"
+                ],
+                [
+                  "upstream add <pool> <host> <port> [weight] [backup]",
+                  "params",
+                  "Adds node to pool"
+                ],
+                [
+                  "upstream drain <pool> <host> <port> [1|0]",
+                  "params",
+                  "Toggles drain mode on a node"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Backend Registration Frame"
+            },
+            {
+              "type": "paragraph",
+              "text": "When an app registers via IPC, it sends an IPC_REGISTER (1) frame with payload:"
+            },
+            {
+              "type": "code",
+              "language": "",
+              "code": "<name> <prefix> <method> <host> <mode> [proxy=<url>] [type=proxy|stream|redirect] [redirect=<url>] [rl=<max>,<window>]"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "6-security-model",
+          "order": 8,
+          "title": "6. Security Model",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "6.1 Anti-Directory Traversal & Path Injection"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "server_path_safe() blocks: .., %2e, %2f, %5c, backslashes \\, ASCII control characters (<0x20, 0x7F)",
+                "Null byte injection: %00 is detected and triggers 400 Bad Request",
+                "Double URL encoding: url_decode() is applied twice to catch encoded traversal"
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "6.2 Rate Limiting & DoS Protection"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "Global tier: 5,000 requests / 60 seconds per IP (ARWS_RL_DEFAULT_MAX)",
+                "Custom tier: Per-route rules injected by apps via IPC (e.g., login: 5 req/60s)",
+                "Temporary IP blocking: arws_ratelimit_block_ip() with configurable duration"
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "6.3 Trusted Proxy Validation"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "X-Forwarded-For and CF-Connecting-IP are only trusted if the peer IP matches a CIDR in ARWS_TRUSTED_PROXY",
+                "Strict inet_pton validation on all IP addresses",
+                "Cloudflare support via BEHIND_CLOUDFLARE=1"
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "6.4 Cache Poisoning Prevention"
+            },
+            {
+              "type": "paragraph",
+              "text": "Responses containing Set-Cookie are never cached (response_has_set_cookie check in cache storage path)."
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "6.5 Session Security"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "Tokens generated with RAND_bytes() (CSPRNG, 256-bit entropy)",
+                "Token comparison uses constant-time ct_compare() — immune to timing side-channel attacks",
+                "Anonymous tracking cookie ARC_ANON_ID uses HttpOnly; SameSite=Lax; Secure flags"
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "6.6 TLS 1.3"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "OpenSSL-based TLS termination on port 443",
+                "Automatic HTTP→HTTPS redirect via dedicated thread on port 80",
+                "Certificate path: arcore/storage/arws/certs/cert.pem and key.pem"
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "7-operational-guide-cli-reference",
+          "order": 9,
+          "title": "7. Operational Guide & CLI Reference",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Start / Stop"
+            },
+            {
+              "type": "code",
+              "language": "bash",
+              "code": "# Boot full ecosystem (ARWS starts automatically as service)\nalrios power on\n\n# Stop everything\nalrios power off\n\n# Hot-reload packages and routes\nalrios power reload"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "ARWS Gateway Commands"
+            },
+            {
+              "type": "code",
+              "language": "bash",
+              "code": "# Check gateway status (mode, port, bind, connections)\nalrios arws status\n\n# List all registered proxy/stream/backend routes\nalrios arws routes\n\n# Reload arws.cfg without restart\nalrios arws cfg reload\n\n# Switch global mode\nalrios arws global production\nalrios arws global test\nalrios arws global maintenance\n\n# Per-route mode override\nalrios arws override myapp.example.com /api/* production\n\n# Upstream pool management\nalrios arws upstream list\nalrios arws upstream add api_pool 10.0.0.1 8080 5 0   # weight=5, backup=0\nalrios arws upstream add api_pool 10.0.0.2 8080 1 1   # backup node\nalrios arws upstream drain api_pool 10.0.0.1 8080 1    # start draining\nalrios arws upstream drain api_pool 10.0.0.1 8080 0    # stop draining"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Maintenance Scenario"
+            },
+            {
+              "type": "code",
+              "language": "bash",
+              "code": "# 1. Add your admin IP to whitelist in arws.cfg:\n#    maintenance_ips=[\"203.0.113.10\"]\n#\n# 2. Switch to maintenance mode:\nalrios arws global maintenance\n\n# 3. Only 203.0.113.10 can access the site; everyone else sees 503 maintenance page\n# 4. When done:\nalrios arws global production"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "8-build-packaging",
+          "order": 10,
+          "title": "8. Build & Packaging",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Compilation"
+            },
+            {
+              "type": "paragraph",
+              "text": "ARWS compiles as a shared library (libarws.arlib) loaded dynamically by arcore:"
+            },
+            {
+              "type": "code",
+              "language": "bash",
+              "code": "gcc -shared -fPIC -O2 \\\n  -Isrc -I../../ALRIOS/core \\\n  -I../../ALRIOS/arkernel/include \\\n  -I../../ALRIOS/arkernel/ipc \\\n  -I../../ALRIOS/arkernel/os/include \\\n  -o $STAGING/libarws.arlib \\\n  src/arws_entry.c src/arws_gateway.c src/arws_utils.c \\\n  src/arws_config.c src/arws_ratelimit.c src/arws_session.c \\\n  src/arws_cache.c src/arws_proxy.c src/arws_stream_proxy.c \\\n  src/arws_upstream.c src/arws_health.c src/modes.c \\\n  src/router_ex.c src/registry.c src/dispatcher.c \\\n  src/server.c src/cJSON.c \\\n  -L$ARCORE/lib -larkernel -lssl -lcrypto -lpthread"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Dependencies"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Library",
+                "Purpose"
+              ],
+              "rows": [
+                [
+                  "libarkernel.a",
+                  "ALRIOS HAL (process, socket, threads, sync)"
+                ],
+                [
+                  "libssl / libcrypto",
+                  "OpenSSL for TLS termination and CSPRNG"
+                ],
+                [
+                  "libpthread",
+                  "POSIX threading"
+                ]
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": ".arapp Manifest (arws.arappmake)"
+            },
+            {
+              "type": "code",
+              "language": "json",
+              "code": "{\n  \"name\": \"arws\",\n  \"version\": \"0.2.02\",\n  \"runtime\": \"native\",\n  \"entry\": \"libarws.arlib\",\n  \"services\": [{\"name\": \"arws\", \"entry\": \"arws_entry\"}],\n  \"files\": [\"libarws.arlib\", \"src/web/404/index.html\", \"src/web/maintenance/index.html\"],\n  \"commands\": [\"routes\", \"status\", \"cfg reload\", \"upstream list\", \"maintenance\", \"ping\"]\n}"
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "paragraph",
+              "text": "Document generated from source code analysis of ARWS v0.2.02. Engineered by ALRI Development. Governed by ALRI GROUP © 2026 — All rights reserved. License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "source": {
+    "docs_ref": "3ec979e971b1a15e4bbc40f8a9d4a00554564258",
+    "docs_updated_at": "2026-12-10T14:34:51.000Z",
+    "ownership": {
+      "path": "alri-responsibility.arord",
+      "sha256": "8c02dafe46ec33f18e915161a32cee2dac1ab070e6ee845149ed2056e2428341"
+    }
+  }
+}

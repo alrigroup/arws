@@ -16,6 +16,8 @@
 
 ---
 
+> **Company:** ALRI Group | **Division:** ALRI Development | **Team:** Core Infrastructure | **Lead:** @alexsanderalri | **License:** ARGLP
+
 ## Overview
 
 **ARWS** (ALRI Web Server) is a native C reverse proxy and load balancer built on top of the [ALRIOS](https://github.com/alrigroup/alrios) kernel. It is designed for high-throughput, low-latency production workloads.
