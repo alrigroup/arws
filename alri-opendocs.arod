@@ -5,9 +5,9 @@
     "title": "ARWS",
     "division": "ALRI Development",
     "team": "Core Infrastructure",
-    "version": "0.0.0",
+    "version": "0.2.3",
     "license": "ARGLP",
-    "status": "stable",
+    "status": "beta",
     "updated_at": "2026-12-10T22:44:52.000Z",
     "tags": [],
     "lead": "alexsanderalri"
