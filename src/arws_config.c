@@ -196,11 +196,22 @@ static int cfg_parse_int(const char *s, int *out) {
     return 0;
 }
 
+static const char *canonical_path(const char *path) {
+    if (!path) return NULL;
+    while (*path == '/') path++;
+    return path;
+}
+
+/* Request paths always start with '/', while arws.cfg keys store the path
+ * without it ("host/path"). Compare them canonically so mode/no-cache
+ * overrides work for exact paths too. */
 static int path_matches_pattern(const char *path, const char *pattern) {
     if (!path || !pattern) return 0;
+    path = canonical_path(path);
+    pattern = canonical_path(pattern);
     int plen = (int)strlen(pattern);
     if (plen > 0 && pattern[plen - 1] == '*') {
-        return strncmp(path, pattern, plen - 1) == 0;
+        return strncmp(path, pattern, (size_t)(plen - 1)) == 0;
     }
     return strcmp(path, pattern) == 0;
 }
@@ -455,7 +466,18 @@ int arws_config_load(const char *path) {
                 if (slash) {
                     *slash = '\0';
                     char *host = key;
-                    char *path = slash + 1;
+
+                    /* Quoted route keys are "host/path"; the router requires
+                     * the prefix to keep its leading '/'. Rebuild the path
+                     * instead of pointing past the separator. */
+                    char path_buf[512];
+                    int path_len = snprintf(path_buf, sizeof(path_buf), "/%s", slash + 1);
+                    if (path_len < 0 || (size_t)path_len >= sizeof(path_buf)) continue;
+                    char *path = path_buf;
+                    /* The cfg format stores "host/path" (no leading slash), and
+                     * dynamic registrations use the same form. Keep the stored
+                     * key canonical so both paths deduplicate. */
+                    const char *store_path = path + 1;
 
                     int is_stream = 0;
                     int is_redirect = 0;
@@ -489,40 +511,56 @@ int arws_config_load(const char *path) {
                         } else if (is_stream) {
                             arws_add_stream_route(path, "*", host,
                                                   arws_config_get_global_mode(), target);
-                            if (stream_route_count < MAX_OVERRIDES) {
-                                cfg_copy(stream_routes[stream_route_count].host,
+                            int idx = stream_route_count;
+                            for (int i = 0; i < stream_route_count; i++) {
+                                if (strcmp(stream_routes[i].host, host) == 0 &&
+                                    strcmp(stream_routes[i].path, store_path) == 0) {
+                                    idx = i;
+                                    break;
+                                }
+                            }
+                            if (idx < MAX_OVERRIDES) {
+                                cfg_copy(stream_routes[idx].host,
                                          sizeof(stream_routes[0].host), host);
-                                cfg_copy(stream_routes[stream_route_count].path,
-                                         sizeof(stream_routes[0].path), path);
-                                cfg_copy(stream_routes[stream_route_count].target_url,
+                                cfg_copy(stream_routes[idx].path,
+                                         sizeof(stream_routes[0].path), store_path);
+                                cfg_copy(stream_routes[idx].target_url,
                                          sizeof(stream_routes[0].target_url), target);
-                                stream_route_count++;
+                                if (idx == stream_route_count) stream_route_count++;
                             }
                         } else {
                             arws_add_proxy_route(path, "*", host,
                                                  arws_config_get_global_mode(), target);
-                            if (proxy_route_count < MAX_OVERRIDES) {
-                                cfg_copy(proxy_routes[proxy_route_count].host,
+                            int idx = proxy_route_count;
+                            for (int i = 0; i < proxy_route_count; i++) {
+                                if (strcmp(proxy_routes[i].host, host) == 0 &&
+                                    strcmp(proxy_routes[i].path, store_path) == 0) {
+                                    idx = i;
+                                    break;
+                                }
+                            }
+                            if (idx < MAX_OVERRIDES) {
+                                cfg_copy(proxy_routes[idx].host,
                                          sizeof(proxy_routes[0].host), host);
-                                cfg_copy(proxy_routes[proxy_route_count].path,
-                                         sizeof(proxy_routes[0].path), path);
-                                cfg_copy(proxy_routes[proxy_route_count].target_url,
+                                cfg_copy(proxy_routes[idx].path,
+                                         sizeof(proxy_routes[0].path), store_path);
+                                cfg_copy(proxy_routes[idx].target_url,
                                          sizeof(proxy_routes[0].target_url), target);
-                                proxy_route_count++;
+                                if (idx == proxy_route_count) proxy_route_count++;
                             }
                         }
                     } else {
                         int idx = override_count;
                         for (int i = 0; i < override_count; i++) {
                             if (strcmp(overrides[i].host, host) == 0 &&
-                                strcmp(overrides[i].path, path) == 0) {
+                                strcmp(overrides[i].path, store_path) == 0) {
                                 idx = i;
                                 break;
                             }
                         }
 
                         cfg_copy(overrides[idx].host, sizeof(overrides[0].host), host);
-                        cfg_copy(overrides[idx].path, sizeof(overrides[0].path), path);
+                        cfg_copy(overrides[idx].path, sizeof(overrides[0].path), store_path);
                         overrides[idx].no_cache = 0;
 
                         char value[256];
