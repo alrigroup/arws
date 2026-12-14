@@ -973,10 +973,22 @@ static void *client_handler_loop(void *arg) {
                                 route_mode = mode;
                             }
 
-                            if (is_stream) {
-                                arws_add_stream_route(prefix, method, h_tok, route_mode, proxy_url);
-                            } else {
-                                arws_add_proxy_route(prefix, method, h_tok, route_mode, proxy_url);
+                            char methods_buf[64];
+                            snprintf(methods_buf, sizeof(methods_buf), "%s", method[0] ? method : "*");
+                            char *m_saveptr = NULL;
+                            char *m_tok = strtok_r(methods_buf, ",", &m_saveptr);
+                            while (m_tok) {
+                                while (*m_tok == ' ' || *m_tok == '\t') m_tok++;
+                                char *m_end = m_tok + strlen(m_tok);
+                                while (m_end > m_tok && (m_end[-1] == ' ' || m_end[-1] == '\t')) *--m_end = '\0';
+                                if (m_tok[0]) {
+                                    if (is_stream) {
+                                        arws_add_stream_route(prefix, m_tok, h_tok, route_mode, proxy_url);
+                                    } else {
+                                        arws_add_proxy_route(prefix, m_tok, h_tok, route_mode, proxy_url);
+                                    }
+                                }
+                                m_tok = strtok_r(NULL, ",", &m_saveptr);
                             }
 
                             if (prefix[0]) {
@@ -986,7 +998,7 @@ static void *client_handler_loop(void *arg) {
                                 if (strcmp(p, "*") == 0 || strcmp(prefix, "/*") == 0 || strcmp(prefix, "*") == 0) {
                                     snprintf(cfg_path, sizeof(cfg_path), "*");
                                 } else if (!p[0] || strcmp(prefix, "/") == 0) {
-                                    snprintf(cfg_path, sizeof(cfg_path), "*");
+                                    cfg_path[0] = '\0';
                                 } else {
                                     snprintf(cfg_path, sizeof(cfg_path), "%s", p);
                                 }
