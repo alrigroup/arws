@@ -1002,14 +1002,16 @@ static void *client_handler_loop(void *arg) {
                                 } else {
                                     snprintf(cfg_path, sizeof(cfg_path), "%s", p);
                                 }
-                                if (is_stream) {
-                                    arws_config_add_stream_route(h_tok, cfg_path, proxy_url);
-                                } else {
-                                    arws_config_add_proxy_route(h_tok, cfg_path, proxy_url);
-                                }
-                                if (!arws_config_has_override(h_tok, cfg_path)) {
-                                    const char *save_mode = (route_mode[0] && strcmp(route_mode, "*") != 0) ? route_mode : arws_config_get_global_mode();
-                                    arws_config_add_override(h_tok, cfg_path, save_mode);
+                                if (cfg_path[0] != '\0') {
+                                    if (is_stream) {
+                                        arws_config_add_stream_route(h_tok, cfg_path, proxy_url);
+                                    } else {
+                                        arws_config_add_proxy_route(h_tok, cfg_path, proxy_url);
+                                    }
+                                    if (!arws_config_has_override(h_tok, cfg_path)) {
+                                        const char *save_mode = (route_mode[0] && strcmp(route_mode, "*") != 0) ? route_mode : arws_config_get_global_mode();
+                                        arws_config_add_override(h_tok, cfg_path, save_mode);
+                                    }
                                 }
                             }
                         }
