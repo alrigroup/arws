@@ -1356,12 +1356,11 @@ static int parse_http_headers(ArwsConnSlot *conn, size_t hdr_end_offset) {
         if (c <= 0x20 || c == 0x7F) return -1;
     }
 
-    if (!server_path_safe(full_path)) return -1;
-
     char *qmark = strchr(full_path, '?');
     if (qmark) {
         *qmark = '\0';
         req->query_params = qmark + 1;
+        if (strstr(req->query_params, "%00")) return -1;
     }
     if (!server_path_safe(full_path)) return -1;
 
