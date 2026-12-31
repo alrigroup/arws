@@ -24,6 +24,9 @@
 #include "arws_ratelimit.h"
 #include "arws_proxy.h"
 #include "arws_stream_proxy.h"
+#ifdef ARWS_USE_RUST_GUARD
+#include "arws_guard.h"
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -96,6 +99,8 @@ struct ClientConnection {
     HttpRequest req;
     char *heap_body;
     size_t heap_body_cap;
+    size_t heap_body_len;
+    int using_heap_body;
 
     /* Large scratch buffers at the end to avoid faulting pages during boot init */
     char read_buf[ARWS_HDR_BUF_SIZE + 1];
@@ -407,6 +412,8 @@ static ArwsConnSlot *worker_slot_alloc(ArwsWorker *w) {
     s->cap_cap = 0;
     s->heap_body = NULL;
     s->heap_body_cap = 0;
+    s->heap_body_len = 0;
+    s->using_heap_body = 0;
     s->ssl = NULL;
     s->trace_id[0] = '\0';
     s->current_path[0] = '\0';
@@ -427,6 +434,8 @@ static void worker_slot_free(ArwsWorker *w, ArwsConnSlot *s) {
         s->heap_body = NULL;
     }
     s->heap_body_cap = 0;
+    s->heap_body_len = 0;
+    s->using_heap_body = 0;
     if (s->sf_fp) {
         fclose(s->sf_fp);
         s->sf_fp = NULL;
@@ -944,7 +953,9 @@ static const char *http_status_text(int status) {
         case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
+        case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
         case 502: return "Bad Gateway";
@@ -1238,7 +1249,14 @@ cJSON *parse_json_body(HttpRequest *req) {
 }
 
 static int parse_strict_content_length(const char *val, size_t *out) {
-    if (!val || val[0] < '0' || val[0] > '9') return -1;
+    if (!val || !out || val[0] < '0' || val[0] > '9') return -1;
+#ifdef ARWS_USE_RUST_GUARD
+    uint64_t cl64 = 0;
+    if (arws_guard_parse_content_length(val, strlen(val), &cl64) != 0) return -1;
+    if (cl64 > (uint64_t)SIZE_MAX) return -1;
+    *out = (size_t)cl64;
+    return 0;
+#else
     errno = 0;
     char *end = NULL;
     unsigned long long cl = strtoull(val, &end, 10);
@@ -1246,6 +1264,7 @@ static int parse_strict_content_length(const char *val, size_t *out) {
     if (cl > (unsigned long long)SIZE_MAX) return -1;
     *out = (size_t)cl;
     return 0;
+#endif
 }
 
 static int hex_val(char c) {
@@ -1279,8 +1298,11 @@ static int decode_path_pass(char *path) {
 static void parse_query_params(HttpRequest *req) {
     if (!req) return;
     req->query_count = 0;
-    char *q = req->query_params;
-    if (!q || q[0] == '\0') return;
+    req->query_parse_buf[0] = '\0';
+    if (!req->query_params || req->query_params[0] == '\0') return;
+    int n = snprintf(req->query_parse_buf, sizeof(req->query_parse_buf), "%s", req->query_params);
+    if (n <= 0) return;
+    char *q = req->query_parse_buf;
     while (q && q[0] != '\0' && req->query_count < (int)(sizeof(req->parsed_query) / sizeof(req->parsed_query[0]))) {
         char *amp = strchr(q, '&');
         if (amp) *amp = '\0';
@@ -1307,6 +1329,8 @@ static int parse_http_headers(ArwsConnSlot *conn, size_t hdr_end_offset) {
     conn->sf_remaining = 0;
     conn->trace_id[0] = '\0';
     conn->current_path[0] = '\0';
+    conn->using_heap_body = 0;
+    conn->heap_body_len = 0;
     snprintf(conn->client_ip, sizeof(conn->client_ip), "%s", conn->peer_ip);
 
     /* Reject NUL bytes and bare CR/LF inside the header block */
@@ -1362,6 +1386,13 @@ static int parse_http_headers(ArwsConnSlot *conn, size_t hdr_end_offset) {
         req->query_params = qmark + 1;
         if (strstr(req->query_params, "%00")) return -1;
     }
+#ifdef ARWS_USE_RUST_GUARD
+    if (!arws_guard_validate_path_query(full_path, strlen(full_path),
+                                        req->query_params,
+                                        req->query_params ? strlen(req->query_params) : 0)) {
+        return -1;
+    }
+#endif
     if (!server_path_safe(full_path)) return -1;
 
     /* Controlled double-decode check on path component */
@@ -1472,14 +1503,44 @@ static int parse_http_headers(ArwsConnSlot *conn, size_t hdr_end_offset) {
     }
 
     size_t body_start = hdr_end_offset + 4;
-    if (content_length > (size_t)(ARWS_HDR_BUF_SIZE - body_start)) {
-        return -1;
+    size_t max_body = arws_route_max_body_bytes(req->path);
+    if (content_length > max_body ||
+        content_length > (size_t)INT_MAX ||
+        content_length > SIZE_MAX - body_start) {
+        return -3; /* 413 Payload Too Large */
     }
 
     conn->headers_parsed = 1;
     conn->body_start = body_start;
     conn->content_length = content_length;
     conn->total_needed = body_start + content_length;
+
+    if (content_length > (size_t)(ARWS_HDR_BUF_SIZE - body_start)) {
+        size_t need = content_length + 1;
+        if (conn->heap_body_cap < need) {
+            ar_mem_free(conn->heap_body);
+            conn->heap_body = (char *)ar_mem_alloc(need);
+            conn->heap_body_cap = conn->heap_body ? need : 0;
+        }
+        if (!conn->heap_body) {
+            conn->headers_parsed = 0;
+            return -4; /* 500 Internal Server Error */
+        }
+        size_t already = (conn->read_len > body_start) ? (conn->read_len - body_start) : 0;
+        if (already > content_length) already = content_length;
+        if (already > 0) {
+            memcpy(conn->heap_body, conn->read_buf + body_start, already);
+        }
+        conn->heap_body_len = already;
+        conn->using_heap_body = 1;
+        if (conn->read_len > body_start + already) {
+            size_t extra = conn->read_len - (body_start + already);
+            memmove(conn->read_buf + body_start, conn->read_buf + body_start + already, extra);
+            conn->read_len = body_start + extra;
+        } else {
+            conn->read_len = body_start;
+        }
+    }
     return 0;
 }
 
@@ -1613,10 +1674,16 @@ static int proto_dispatch_captured(ArwsConnSlot *slot, const ArwsProtoRequest *r
         return 0;
     }
 
-    /* The canonical HTTP/1.1 pipeline buffers request bodies inside read_buf.
-     * Reject oversized framed bodies early with 413 instead of a generic 400. */
-    if (hdr_end + 4 > ARWS_HDR_BUF_SIZE ||
-        req->body_len > (size_t)ARWS_HDR_BUF_SIZE - (hdr_end + 4)) {
+    if (hdr_end + 4 > ARWS_HDR_BUF_SIZE) {
+        resp->status = 431;
+        resp->content_type = "text/plain; charset=utf-8";
+        resp->body = "Request Header Fields Too Large";
+        resp->body_len = 31;
+        return 0;
+    }
+
+    size_t max_body = arws_route_max_body_bytes(req->path);
+    if (req->body_len > max_body || req->body_len > (size_t)INT_MAX) {
         resp->status = 413;
         resp->content_type = "text/plain; charset=utf-8";
         resp->body = "Payload Too Large";
@@ -1629,9 +1696,20 @@ static int proto_dispatch_captured(ArwsConnSlot *slot, const ArwsProtoRequest *r
     int pr = parse_http_headers(slot, hdr_end);
     if (pr != 0) {
         slot->cap_active = 0;
-        resp->status = (pr == -2) ? 501 : 400;
+        if (pr == -2) {
+            resp->status = 501;
+            resp->body = "Not Implemented";
+        } else if (pr == -3) {
+            resp->status = 413;
+            resp->body = "Payload Too Large";
+        } else if (pr == -4) {
+            resp->status = 500;
+            resp->body = "Internal Server Error";
+        } else {
+            resp->status = 400;
+            resp->body = "Bad Request";
+        }
         resp->content_type = "text/plain; charset=utf-8";
-        resp->body = (pr == -2) ? "Not Implemented" : "Bad Request";
         resp->body_len = strlen((const char *)resp->body);
         return 0;
     }
@@ -1684,6 +1762,13 @@ static int proto_dispatch_captured(ArwsConnSlot *slot, const ArwsProtoRequest *r
         resp->body = "Internal Server Error";
         resp->body_len = 21;
     }
+    if (slot->heap_body && slot->heap_body_cap > 65536) {
+        ar_mem_free(slot->heap_body);
+        slot->heap_body = NULL;
+        slot->heap_body_cap = 0;
+    }
+    slot->heap_body_len = 0;
+    slot->using_heap_body = 0;
     return 0;
 }
 
@@ -1811,7 +1896,7 @@ static void finish_request_keepalive(ArwsWorker *w, ArwsConnSlot *slot, uint64_t
         return;
     }
 
-    size_t consumed = slot->total_needed;
+    size_t consumed = slot->using_heap_body ? slot->body_start : slot->total_needed;
     if (slot->read_len > consumed) {
         size_t rem = slot->read_len - consumed;
         memmove(slot->read_buf, slot->read_buf + consumed, rem);
@@ -1819,6 +1904,13 @@ static void finish_request_keepalive(ArwsWorker *w, ArwsConnSlot *slot, uint64_t
     } else {
         slot->read_len = 0;
     }
+    if (slot->heap_body && slot->heap_body_cap > 65536) {
+        ar_mem_free(slot->heap_body);
+        slot->heap_body = NULL;
+        slot->heap_body_cap = 0;
+    }
+    slot->using_heap_body = 0;
+    slot->heap_body_len = 0;
     slot->read_buf[slot->read_len] = '\0';
     slot->headers_parsed = 0;
     slot->body_start = 0;
@@ -2049,6 +2141,10 @@ static void handle_conn_read(ArwsWorker *w, ArwsConnSlot *slot, uint64_t now_ms)
                     slot->keep_alive = 0;
                     if (pr == -2) {
                         server_send_response(slot, 501, "text/plain", "Not Implemented");
+                    } else if (pr == -3) {
+                        server_send_response(slot, 413, "text/plain", "Payload Too Large");
+                    } else if (pr == -4) {
+                        server_send_response(slot, 500, "text/plain", "Internal Server Error");
                     } else {
                         server_send_response(slot, 400, "text/plain", "Bad Request");
                     }
@@ -2058,7 +2154,28 @@ static void handle_conn_read(ArwsWorker *w, ArwsConnSlot *slot, uint64_t now_ms)
             }
         }
 
-        if (slot->headers_parsed && slot->read_len < slot->total_needed) {
+        if (slot->headers_parsed && slot->using_heap_body &&
+            slot->heap_body_len < slot->content_length) {
+            slot->state = ARWS_CONN_READ_BODY;
+            size_t rem = slot->content_length - slot->heap_body_len;
+            size_t want = (rem > 65536U) ? 65536U : rem;
+            int n = server_conn_read(slot, slot->heap_body + slot->heap_body_len, (int)want);
+            if (n < 0) {
+                if (n == -EAGAIN || n == -EWOULDBLOCK || errno == EAGAIN || errno == EWOULDBLOCK) break;
+                worker_slot_free(w, slot);
+                return;
+            }
+            if (n == 0) {
+                worker_slot_free(w, slot);
+                return;
+            }
+            slot->heap_body_len += (size_t)n;
+            conn_arm_wheel(slot, ARWS_KEEPALIVE_IDLE_MS, now_ms);
+            continue;
+        }
+
+        if (slot->headers_parsed && !slot->using_heap_body &&
+            slot->read_len < slot->total_needed) {
             slot->state = ARWS_CONN_READ_BODY;
             need_recv = 1;
         }
@@ -2089,10 +2206,16 @@ static void handle_conn_read(ArwsWorker *w, ArwsConnSlot *slot, uint64_t now_ms)
         char saved_byte = '\0';
         size_t body_end = slot->body_start + slot->content_length;
         if (slot->content_length > 0) {
-            saved_byte = slot->read_buf[body_end];
-            slot->req.body = slot->read_buf + slot->body_start;
-            slot->req.body[slot->content_length] = '\0';
-            slot->req.body_length_in_buffer = (int)slot->content_length;
+            if (slot->using_heap_body) {
+                slot->heap_body[slot->content_length] = '\0';
+                slot->req.body = slot->heap_body;
+                slot->req.body_length_in_buffer = (int)slot->content_length;
+            } else {
+                saved_byte = slot->read_buf[body_end];
+                slot->req.body = slot->read_buf + slot->body_start;
+                slot->req.body[slot->content_length] = '\0';
+                slot->req.body_length_in_buffer = (int)slot->content_length;
+            }
         }
 
         /* Single Rate Limit check (SPEC-04.2): 1 = allowed, 0 = blocked */
@@ -2106,7 +2229,7 @@ static void handle_conn_read(ArwsWorker *w, ArwsConnSlot *slot, uint64_t now_ms)
             }
         }
 
-        if (slot->content_length > 0) {
+        if (slot->content_length > 0 && !slot->using_heap_body) {
             slot->read_buf[body_end] = saved_byte;
         }
 

@@ -1,5 +1,6 @@
 .staging/
 build/
+crates/*/target/
 *.o
 *.a
 *.so
