@@ -8,6 +8,7 @@
  */
 
 #include "arws_proto.h"
+#include "../arws_body_limit.h"
 #include "aros_hal.h"
 
 #include <nghttp2/nghttp2.h>
@@ -18,7 +19,6 @@
 
 #define ARWS_H2_MAX_STREAMS     128
 #define ARWS_H2_MAX_REQ_HEADERS 64
-#define ARWS_H2_MAX_BODY        (16U * 1024U) /* matches ARWS_HDR_BUF_SIZE */
 
 typedef struct {
     size_t name_off;
@@ -507,13 +507,21 @@ static int on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
     H2Stream *st = h2_find_stream(s, stream_id);
     if (!st || st->refused) return 0;
 
-    if (st->body_len + len > ARWS_H2_MAX_BODY) {
+    size_t max_body = arws_route_max_body_bytes(st->path_set ? (st->arena + st->path_off) : NULL);
+    if (len > max_body || st->body_len > max_body - len) {
         st->body_overflow = 1;
         return 0;
     }
     if (st->body_len + len > st->body_cap) {
+        size_t need = st->body_len + len;
         size_t want = st->body_cap ? st->body_cap : 1024;
-        while (want < st->body_len + len) want *= 2;
+        while (want < need) {
+            if (want > max_body / 2) {
+                want = max_body;
+                break;
+            }
+            want *= 2;
+        }
         uint8_t *nb = (uint8_t *)realloc(st->body, want);
         if (!nb) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         st->body = nb;

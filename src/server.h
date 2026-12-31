@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "aros_hal.h"
+#include "arws_body_limit.h"
 
 typedef struct cJSON cJSON;
 
@@ -63,6 +64,7 @@ typedef struct {
     int path_param_count;
     QueryParam parsed_query[50];
     int query_count;
+    char query_parse_buf[2048];
     cJSON *json_doc;
     int body_length_in_buffer;
     char host[256];

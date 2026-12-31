@@ -208,6 +208,20 @@ static int send_all(int fd, const unsigned char *data, int len) {
     return sent;
 }
 
+static int send_all_size(int fd, const unsigned char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        size_t rem = len - sent;
+        size_t chunk = (rem > (size_t)ARWS_STREAM_BUF_SIZE)
+                           ? (size_t)ARWS_STREAM_BUF_SIZE
+                           : rem;
+        int n = ar_socket_send(fd, (const char *)data + sent, chunk);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
 static int find_header_end(const unsigned char *buf, int len) {
     for (int i = 0; i + 3 < len; i++) {
         if (buf[i] == '\r' && buf[i + 1] == '\n' &&
@@ -497,8 +511,8 @@ static int is_dropped_request_header(const char *name, int ws_upgrade) {
     return 0;
 }
 
-int arws_build_http_request(ClientConnection *conn, HttpRequest *req,
-                            unsigned char *buf, int bufsize) {
+static int arws_build_http_headers(ClientConnection *conn, HttpRequest *req,
+                                   unsigned char *buf, int bufsize) {
     if (!req || !buf || bufsize <= 0) return -1;
 
     int ws_upgrade = is_websocket_upgrade(req);
@@ -535,9 +549,16 @@ int arws_build_http_request(ClientConnection *conn, HttpRequest *req,
                      trace_id ? trace_id : "0");
     if (n < 0 || pos + n >= bufsize) return -1;
     pos += n;
+    return pos;
+}
+
+int arws_build_http_request(ClientConnection *conn, HttpRequest *req,
+                            unsigned char *buf, int bufsize) {
+    int pos = arws_build_http_headers(conn, req, buf, bufsize);
+    if (pos <= 0) return -1;
 
     if (req->body && req->body_length_in_buffer > 0) {
-        if (pos + req->body_length_in_buffer > bufsize) return -1;
+        if (req->body_length_in_buffer > bufsize - pos) return -1;
         memcpy(buf + pos, req->body, (size_t)req->body_length_in_buffer);
         pos += req->body_length_in_buffer;
     }
@@ -555,11 +576,21 @@ int arws_stream_proxy_forward(ClientConnection *conn, HttpRequest *req,
         return -1;
     }
 
-    int raw_len = arws_build_http_request(conn, req, tl_req_buf, (int)sizeof(tl_req_buf));
-    if (raw_len <= 0) return -1;
+    int hdr_len = arws_build_http_headers(conn, req, tl_req_buf, (int)sizeof(tl_req_buf));
+    if (hdr_len <= 0) return -1;
 
-    ARWS_TRACE(CYN "[ARWS-PROXY]" RST " forward: target=%s, raw_len=%d, host=%s, path=%s\n",
-               target_url, raw_len, req->host, req->path);
+    size_t body_len = (req->body && req->body_length_in_buffer > 0)
+                          ? (size_t)req->body_length_in_buffer
+                          : 0;
+    int inline_body = (body_len > 0 && body_len <= (size_t)(sizeof(tl_req_buf) - (size_t)hdr_len));
+    int raw_len = hdr_len;
+    if (inline_body) {
+        memcpy(tl_req_buf + hdr_len, req->body, body_len);
+        raw_len += (int)body_len;
+    }
+
+    ARWS_TRACE(CYN "[ARWS-PROXY]" RST " forward: target=%s, hdr_len=%d, body_len=%zu, host=%s, path=%s\n",
+               target_url, hdr_len, body_len, req->host, req->path);
 
     int target_fd = pool_acquire_conn(is_unix, host_or_path, port);
     if (target_fd < 0) return -1;
@@ -570,6 +601,13 @@ int arws_stream_proxy_forward(ClientConnection *conn, HttpRequest *req,
         target_fd = connect_upstream(is_unix, host_or_path, port);
         if (target_fd < 0 || send_all(target_fd, tl_req_buf, raw_len) < 0) {
             if (target_fd >= 0) ar_socket_close(target_fd);
+            return -1;
+        }
+    }
+
+    if (body_len > 0 && !inline_body) {
+        if (send_all_size(target_fd, (const unsigned char *)req->body, body_len) < 0) {
+            ar_socket_close(target_fd);
             return -1;
         }
     }
