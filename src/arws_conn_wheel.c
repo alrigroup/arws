@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 ALRIGROUP
+ * Copyright (c) 2027 ALRIGROUP
  * Engineered and maintained by ALRI Development
  *
  * This code is licensed under the ARGLR - ALRI GROUP LICENSE RESERVED

@@ -32,7 +32,7 @@ In the external Zero-Trust QA audit, `arws` obtained the score **48/100 (FAILED)
 | DEF-06 | `src/server.c` | 412 | HIGH | Slowloris Risk | Socket read without timeout limit between request chunks |
 | DEF-07 | `src/arws_upstream.c`| 89 | MEDIUM | Network Timeout | Connection to backend upstream without `SO_SNDTIMEO` configured |
 | DEF-08 | Git History | HEAD | LOW | Git Standards | Commit `32e59e5` outside the mandatory semantic convention |
-| DEF-09 | 43 `.c`/`.h` files| 1-15 | MEDIUM | Governance/IP | 2026 copyright headers missing |
+| DEF-09 | 43 `.c`/`.h` files| 1-15 | MEDIUM | Governance/IP | 2027 copyright headers missing |
 
 ---
 
@@ -63,7 +63,7 @@ strcat(response, "\r\n");
 #### Corrected and Hardened Code (After):
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Proprietary and confidential. Unauthorized copying is prohibited.
  * ==================================================================== */
 
@@ -98,7 +98,7 @@ int build_http_response_headers(char *out_buf, size_t buf_size, int status_code,
 #### Corrected and Hardened Code (After):
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Proprietary and confidential. Unauthorized copying is prohibited.
  * ==================================================================== */
 
@@ -124,7 +124,7 @@ int arws_copy_route_safe(char *dest, size_t dest_size, const char *src) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * ==================================================================== */
 
 #include <sys/socket.h>
@@ -173,7 +173,7 @@ Every PR submitted to `arws` must mandatorily pass through 6 automated and manua
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-01
  * ==================================================================== */
 
@@ -197,7 +197,7 @@ void test_arws_subsystem_case_01(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-02
  * ==================================================================== */
 
@@ -221,7 +221,7 @@ void test_arws_subsystem_case_02(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-03
  * ==================================================================== */
 
@@ -245,7 +245,7 @@ void test_arws_subsystem_case_03(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-04
  * ==================================================================== */
 
@@ -269,7 +269,7 @@ void test_arws_subsystem_case_04(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-05
  * ==================================================================== */
 
@@ -293,7 +293,7 @@ void test_arws_subsystem_case_05(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-06
  * ==================================================================== */
 
@@ -317,7 +317,7 @@ void test_arws_subsystem_case_06(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-07
  * ==================================================================== */
 
@@ -341,7 +341,7 @@ void test_arws_subsystem_case_07(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-08
  * ==================================================================== */
 
@@ -365,7 +365,7 @@ void test_arws_subsystem_case_08(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-09
  * ==================================================================== */
 
@@ -389,7 +389,7 @@ void test_arws_subsystem_case_09(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-10
  * ==================================================================== */
 
@@ -413,7 +413,7 @@ void test_arws_subsystem_case_10(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-11
  * ==================================================================== */
 
@@ -437,7 +437,7 @@ void test_arws_subsystem_case_11(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-12
  * ==================================================================== */
 
@@ -461,7 +461,7 @@ void test_arws_subsystem_case_12(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-13
  * ==================================================================== */
 
@@ -485,7 +485,7 @@ void test_arws_subsystem_case_13(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-14
  * ==================================================================== */
 
@@ -509,7 +509,7 @@ void test_arws_subsystem_case_14(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-15
  * ==================================================================== */
 
@@ -533,7 +533,7 @@ void test_arws_subsystem_case_15(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-16
  * ==================================================================== */
 
@@ -557,7 +557,7 @@ void test_arws_subsystem_case_16(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-17
  * ==================================================================== */
 
@@ -581,7 +581,7 @@ void test_arws_subsystem_case_17(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-18
  * ==================================================================== */
 
@@ -605,7 +605,7 @@ void test_arws_subsystem_case_18(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-19
  * ==================================================================== */
 
@@ -629,7 +629,7 @@ void test_arws_subsystem_case_19(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-20
  * ==================================================================== */
 
@@ -653,7 +653,7 @@ void test_arws_subsystem_case_20(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-21
  * ==================================================================== */
 
@@ -677,7 +677,7 @@ void test_arws_subsystem_case_21(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-22
  * ==================================================================== */
 
@@ -701,7 +701,7 @@ void test_arws_subsystem_case_22(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-23
  * ==================================================================== */
 
@@ -725,7 +725,7 @@ void test_arws_subsystem_case_23(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-24
  * ==================================================================== */
 
@@ -749,7 +749,7 @@ void test_arws_subsystem_case_24(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-25
  * ==================================================================== */
 
@@ -773,7 +773,7 @@ void test_arws_subsystem_case_25(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-26
  * ==================================================================== */
 
@@ -797,7 +797,7 @@ void test_arws_subsystem_case_26(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-27
  * ==================================================================== */
 
@@ -821,7 +821,7 @@ void test_arws_subsystem_case_27(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-28
  * ==================================================================== */
 
@@ -845,7 +845,7 @@ void test_arws_subsystem_case_28(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-29
  * ==================================================================== */
 
@@ -869,7 +869,7 @@ void test_arws_subsystem_case_29(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-30
  * ==================================================================== */
 
@@ -893,7 +893,7 @@ void test_arws_subsystem_case_30(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-31
  * ==================================================================== */
 
@@ -917,7 +917,7 @@ void test_arws_subsystem_case_31(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-32
  * ==================================================================== */
 
@@ -941,7 +941,7 @@ void test_arws_subsystem_case_32(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-33
  * ==================================================================== */
 
@@ -965,7 +965,7 @@ void test_arws_subsystem_case_33(void) {
 
 ```c
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Test Case Unit Specification: TC-ARWS-EDGE-34
  * ==================================================================== */
 
@@ -993,7 +993,7 @@ void test_arws_subsystem_case_34(void) {
 - [ ] Valgrind attests 0 memory leaks.
 - [ ] AddressSanitizer and UndefinedBehaviorSanitizer approved with 0 failures.
 - [ ] Load test with `wrk -c 100 -t 4 -d 10s` reaches at least 10,000 requests/second.
-- [ ] 2026 Copyright headers injected into 100% of the files.
+- [ ] 2027 Copyright headers injected into 100% of the files.
 
 ---
 *Document issued by the ALRI.AI Engineering & CyberSec Directorate — Zero Tolerance for Technical Debt.*
