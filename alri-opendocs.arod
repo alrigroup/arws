@@ -8,7 +8,7 @@
     "version": "0.2.3",
     "license": "ARGLP",
     "status": "beta",
-    "updated_at": "2026-12-10T22:44:52.000Z",
+    "updated_at": "2027-01-02T15:10:41.000Z",
     "tags": [],
     "lead": "alexsanderalri"
   },
@@ -30,7 +30,7 @@
             },
             {
               "type": "paragraph",
-              "text": "Version: 0.2.02 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP"
+              "text": "Version: 0.2.02 | Engineered by ALRI Development | Governed by ALRI GROUP © 2027 | License: ARGLP"
             },
             {
               "type": "divider"
@@ -2130,7 +2130,7 @@
             },
             {
               "type": "paragraph",
-              "text": "Document generated from source code analysis of ARWS v0.2.02. Engineered by ALRI Development. Governed by ALRI GROUP © 2026 — All rights reserved. License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)"
+              "text": "Document generated from source code analysis of ARWS v0.2.02. Engineered by ALRI Development. Governed by ALRI GROUP © 2027 — All rights reserved. License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)"
             }
           ]
         }
@@ -2138,8 +2138,8 @@
     }
   ],
   "source": {
-    "docs_ref": "801d0bb5adaf299d4d7e32903b24fd1cb7a77476",
-    "docs_updated_at": "2026-12-10T22:44:52.000Z",
+    "docs_ref": "96bfaff90e40d3d35a8107cd8cc6bd21792fefe7",
+    "docs_updated_at": "2027-01-02T15:10:41.000Z",
     "ownership": {
       "path": "alri-responsibility.arord",
       "sha256": "8c02dafe46ec33f18e915161a32cee2dac1ab070e6ee845149ed2056e2428341"
