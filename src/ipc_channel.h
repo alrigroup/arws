@@ -1,5 +1,5 @@
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * Proprietary and confidential. Unauthorized copying is prohibited.
  * ==================================================================== */
 

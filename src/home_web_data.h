@@ -230,7 +230,7 @@ static const char *home_html = R"homeweb(
             </a>
         </div>
         <p class="footer-quote" data-i18n="footer_quote">"Construindo o futuro, uma camada de cada vez."</p>
-        <p class="footer-copy">&copy; 2020-2026 ALRI Group. All rights reserved. <span id="easter-egg" title="Restricted Area"><i class="fas fa-lock"></i></span></p>
+        <p class="footer-copy">&copy; 2020-2027 ALRI Group. All rights reserved. <span id="easter-egg" title="Restricted Area"><i class="fas fa-lock"></i></span></p>
     </footer>
 
     <script src="/home/script.js"></script>
